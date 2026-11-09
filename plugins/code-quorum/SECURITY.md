@@ -81,11 +81,33 @@ still read otherwise-readable paths outside `$HOME`. The sandbox covers only the
 council seat, not interactive `agy` use.
 
 The seat starts agy with `--agent code-quorum-seat`, a custom agent the seat
-writes into each private HOME with a tool list of exactly `view_file`,
-`list_dir`, `grep_search` and `find_by_name` and no subagents. That list is
-what lets the seat search a repository (agy 1.2.7 removed the search tools from
-its default agent); it is not the boundary. The sandbox still decides what any
-tool can reach.
+writes into each private HOME with a tool list of exactly `view_file` and
+`run_command` and no subagents. agy 1.5.3 disabled its `list_dir`,
+`grep_search` and `find_by_name` tools, so the seat lists and searches through
+the shell. The sandbox confines that shell:
+
+- Only `/bin/zsh` and a fixed list of read utilities (`ls`, `cat`, `find`,
+  `grep`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`) may execute. No
+  interpreter, `env`, `xargs`, `sed` or `awk` is on the list, because each can
+  start other programs.
+- Only the agy binary, started by `sandbox-exec`, has network access and may
+  write its runtime state, its private `TMPDIR`, and its `bin/agentapi` shim.
+  A shell cannot re-execute agy to gain those rights.
+- Shells and utilities cannot write files. They can write only to `/dev/null`,
+  `/dev/fd`, and the terminal agy opens for them; only agy may open a
+  `/dev/ttys*` device, so a shell cannot read or write another terminal.
+- Shells and utilities may read only inside `cwd` (plus readable paths outside
+  `$HOME`). agy's credential and runtime state and the login keychain are
+  readable only by the agy process (and `/usr/bin/security`, for the keychain).
+  agy's own `view_file` tool runs in that process, so it can still reach them;
+  Seatbelt alone cannot separate it.
+
+The tool list is not the boundary; the sandbox decides what any tool can
+reach. Live checks prove the shell is refused a workspace write, a program not
+on the list, a TCP connection (zsh's built-in and `curl`), and a read outside
+`cwd`. Each check first proves its shell ran, so a refusal cannot pass by
+default. Kernel probes in `tests/test_agy_shell_containment.py` also prove the
+shell cannot read agy's OAuth token or the keychain, or open another terminal.
 
 Each agy attempt writes a diagnostic log containing routing/error evidence and
 potentially reviewed prompt material. Code Quorum pre-creates the log directory

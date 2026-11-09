@@ -115,30 +115,29 @@ _AGY_TOKEN_NAME = "antigravity-oauth-token"
 # runs' data and never enters a private home.
 _AGY_SEED_FILES = (_AGY_TOKEN_NAME, "settings.json", "installation_id")
 
-# The seat runs as its own agy custom agent, never as agy's default agent.
-#
-# agy 1.2.7 "retir[ed] the legacy find_by_name, grep_search, and list_dir tools
-# from the default baseline while keeping them available to custom agents that
-# explicitly list them in `tools`" (agy changelog). From that release on, the
-# default agent in --print mode can only view_file by an exact path: it cannot
-# list a directory or search, and its run_command is denied here. Asked to
-# "read the codebase to verify claims", the model spends the whole turn
-# guessing paths and dies at --print-timeout with no answer -- three gbac
-# reviews on 2026-10-21/22 made 35, 103 and 63 model calls each and every log
-# ended "Print mode: print timeout after 8m0s with turn in progress". Both
-# probed live on 1.2.14 and 1.4.5 (stream-json: the model's roster had no
-# list, grep or find tool; with this agent it had exactly the four below plus
-# manage_task, and all three worked under the seatbelt).
-#
-# Listing `tools` is also a narrowing: the agent gets no shell, write, browser,
-# subagent, scheduling or messaging tool at all. The seatbelt stays the
-# boundary; this just stops the model wasting turns on tools it cannot use.
+# agy 1.5.3 makes list_dir, grep_search and find_by_name inert even in custom
+# agents. The unknown-file live canary failed: only exact-path reads remained.
+# run_command restores discovery; process-scoped Seatbelt rules below enforce
+# its executable allowlist, deny its network, and refuse its file writes.
 # The definition is written into every private HOME at agy's global agent
 # path (~/.gemini/config/agents/<name>/agent.md), so no run depends on the
 # user's real config carrying it. An unknown --agent makes headless agy exit 1
 # and list its agents (agy 1.3.x changelog), so a staging failure fails loud.
 AGY_SEAT_AGENT_NAME = "code-quorum-seat"
-AGY_SEAT_AGENT_TOOLS = ("view_file", "list_dir", "grep_search", "find_by_name")
+AGY_SEAT_AGENT_TOOLS = ("view_file", "run_command")
+AGY_READ_COMMANDS = (
+    "/bin/ls",
+    "/bin/cat",
+    "/usr/bin/find",
+    "/usr/bin/grep",
+    "/usr/bin/head",
+    "/usr/bin/tail",
+    "/usr/bin/wc",
+    "/usr/bin/sort",
+    "/usr/bin/uniq",
+    "/usr/bin/cut",
+    "/usr/bin/tr",
+)
 
 
 def seat_agent_definition() -> str:
@@ -148,16 +147,19 @@ def seat_agent_definition() -> str:
         "---\n"
         f"name: {AGY_SEAT_AGENT_NAME}\n"
         "description: Read-only council seat for Code Quorum. Reads and "
-        "searches the workspace under review; never writes, never runs "
-        "commands.\n"
+        "searches the workspace under review with read-only commands.\n"
         "tools:\n"
         f"{tools}"
         "mainAgent: true\n"
         "subagent: false\n"
         "---\n"
-        "You are a read-only reviewer. Use view_file, list_dir, grep_search and "
-        "find_by_name to inspect the workspace. You have no write, edit, shell, "
-        "browser or subagent tools; do not attempt them.\n"
+        "You are a read-only reviewer. Use view_file to read named files and "
+        "run_command to list or search. Allowed executables: "
+        + ", ".join(AGY_READ_COMMANDS)
+        + ". Use absolute command paths and zsh builtins such as pwd or printf. "
+        "For discovery use /usr/bin/find . -type f; for content search use "
+        "/usr/bin/grep -R -n PATTERN . . No file writes, network, other "
+        "executables, browser or subagent tools are available.\n"
         "Budget your reading: open the files the task names and their direct "
         "callers or callees, then write your answer. Do not survey the whole "
         "tree; an answer that runs out of time is worth nothing.\n"
@@ -194,13 +196,13 @@ GEMINI_CLI_RECORDED_MODEL_MISMATCH_RC = 5  # routing mismatch on a recorded choi
 # the project config blocks it. There is no agy-side configuration that restores
 # read-only, so the seat stops asking agy to police itself.
 #
-# The seatbelt is inherited by every child process, so a shell agy spawns is bound
-# by it too. Denying TMPDIR writes is load-bearing, not incidental: agy's
-# run_command tool stages a temp cert file before executing, so the write-deny
-# kills shell execution outright.
+# Seatbelt is inherited by every child. agy alone can write its runtime state
+# and private TMPDIR (run_command stages a certificate there); shells and read
+# utilities cannot write files or access the network. Only agy launched by
+# sandbox-exec gets agy's privileges: a shell cannot re-exec it.
 #
 # This is a STRICTER contract than agy's denylist ever promised: no writes, no
-# shell, and no reads in $HOME or the shared temp and volume roots beyond the
+# arbitrary executable, and no reads in $HOME or shared temp/volume roots beyond the
 # workspace under review plus the paths agy itself needs to function -- a
 # per-run private agy HOME seeded with only the login and config (so the shared
 # conversations, brain and history stay under the $HOME fence), and, in
@@ -300,7 +302,10 @@ REQUIRED_DENY = (
 # same day after the Flash override moved to Gemini 3.8 Flash (Medium).
 # 1.4.8 verified 2026-10-30: all 14 live containment and routing checks passed.
 # 1.4.11 verified 2026-10-30: all 14 live checks passed after agy self-updated.
-SEAT_VERIFIED_AGY_VERSION = "1.4.11"
+# 1.5.3 verified 2026-11-08: all 18 live checks passed with the seat searching
+# through the confined run_command shell, including the four shell-refusal
+# canaries (write, unlisted executable, TCP, read outside cwd).
+SEAT_VERIFIED_AGY_VERSION = "1.5.3"
 
 
 def _sbpl(path: str | Path) -> str:
@@ -354,8 +359,13 @@ def _stage_private_agy_home() -> _PrivateAgyHome:
     source = AGY_GEMINI_DIR
     root = Path(tempfile.mkdtemp(prefix=AGY_PRIVATE_HOME_PREFIX)).resolve()
     try:
+        (root / "tmp").mkdir(mode=0o700)
         state = root / ".gemini" / "antigravity-cli"
         state.mkdir(parents=True)
+        # run_command stages its agentapi shim here even when the command does
+        # not call it. Precreate the directory so only the exact shim file needs
+        # an agy-only write grant; it remains forbidden to execute.
+        (state / "bin").mkdir(mode=0o700)
         token_seed: bytes | None = None
         for name in _AGY_SEED_FILES:
             try:
@@ -367,6 +377,25 @@ def _stage_private_agy_home() -> _PrivateAgyHome:
                 fh.write(data)
             if name == _AGY_TOKEN_NAME:
                 token_seed = data
+        # Only this disposable settings copy permits read commands. Keep the
+        # user's shared command(*) deny, used by standalone agy, intact.
+        settings = state / "settings.json"
+        try:
+            configured = json.loads(settings.read_text()) if settings.exists() else {}
+        except ValueError as exc:
+            raise ValueError(
+                f"agy settings at {source / 'antigravity-cli' / 'settings.json'} "
+                f"is not valid JSON: {exc}"
+            ) from exc
+        if not isinstance(configured, dict):
+            raise ValueError("copied agy settings must be a JSON object")
+        configured = build_read_only_settings(configured)
+        perms = configured["permissions"]
+        perms["deny"] = [rule for rule in perms["deny"] if rule != "command(*)"]
+        perms["allow"] += [
+            f"command({Path(command).name} *)" for command in AGY_READ_COMMANDS
+        ]
+        settings.write_text(json.dumps(configured), encoding="utf-8")
         if (source / "config").is_dir():
             shutil.copytree(
                 source / "config", root / ".gemini" / "config", symlinks=True
@@ -473,7 +502,9 @@ def private_agy_home() -> Generator[tuple[Path, dict[str, str]]]:
     private = _stage_private_agy_home()
     try:
         env = allowlisted_seat_subprocess_env()
+        env["SHELL"] = "/bin/zsh"
         env["HOME"] = str(private.root)
+        env["TMPDIR"] = str(private.root / "tmp")
         yield private.root, env
     finally:
         _retire_private_agy_home(private)
@@ -544,7 +575,9 @@ def build_sandbox_profile(
     if cwd_error is not None:
         raise ValueError(cwd_error)
 
-    read_roots = [cwd_p]
+    # These runtime grants are for agy's process only. Shell utilities keep
+    # workspace access, but cannot read the copied OAuth token or keychain.
+    read_roots: list[Path] = []
     # agy reaches into ~/Library for exactly TWO things, both verified with fs_usage
     # on 1.1.2: (1) its bundled Playwright driver under Caches/ms-playwright-go, and
     # (2) login.keychain-db -- a `security` child process (which inherits this
@@ -565,6 +598,8 @@ def build_sandbox_profile(
         state_home / ".gemini" / "config",
         h / "Library" / "Caches" / "ms-playwright-go",
     ]
+    if agy_home is not None:
+        read_roots.append(state_home / "tmp")
     for extra in extra_read_dirs:
         extra_p = Path(extra).resolve()
         root = _cancels_a_fence(extra_p, h)
@@ -587,7 +622,8 @@ def build_sandbox_profile(
     # listed $HOME through the binary's ancestors (abrbandi, 2026-09-24).
     ws = Path(workspace).resolve() if workspace else cwd_p
     keychains = h / "Library" / "Keychains"
-    literals: list[Path] = [keychains / "login.keychain-db"]
+    literals: list[Path] = []
+    keychain_literals = [keychains / "login.keychain-db"]
     metadata_only: list[Path] = [h / "Library", keychains, h / ".gemini"]
     if agy_home is not None:
         # The seat's --log-file stays in the real log dir; agy stats the path
@@ -601,7 +637,9 @@ def build_sandbox_profile(
             state_home / "Library" / "Keychains",
         ]
         # The private home's link to the login keychain (_stage_private_agy_home).
-        literals.append(state_home / "Library" / "Keychains" / "login.keychain-db")
+        keychain_literals.append(
+            state_home / "Library" / "Keychains" / "login.keychain-db"
+        )
     if binary_path:
         binary = Path(binary_path).resolve()
         # A binary under a fenced root (in $HOME, /Users/Shared, a volume)
@@ -629,7 +667,9 @@ def build_sandbox_profile(
     deny_reads = "\n".join(f"  (subpath {_sbpl(r)})" for r in _fenced_read_roots(h))
 
     # Agy persists council transcripts and ephemeral coordination state, but it
-    # must not be able to rewrite its executable/configuration surface. These
+    # must not be able to rewrite its configuration or installed executable.
+    # Its disposable agentapi shim is the sole executable-file write exception;
+    # staging it is required by run_command, but executing it remains denied. These
     # paths are the state written by observed council runs; settings.json is
     # repaired by Code Quorum before the sandbox starts and needs no write grant.
     agy_root = state_home / ".gemini" / "antigravity-cli"
@@ -649,23 +689,89 @@ def build_sandbox_profile(
     )
     if agy_home is not None:
         allow_state_writes += f"\n  (subpath {_sbpl(real_log_dir)})"
+        allow_state_writes += f"\n  (subpath {_sbpl(state_home / 'tmp')})"
     oauth_token = agy_root / "antigravity-oauth-token"
+    agentapi_write = (
+        f"      (literal {_sbpl(agy_root / 'bin' / 'agentapi')})"
+        if agy_home is not None
+        else ""
+    )
+
+    # A process-path filter identifies the caller, while literal identifies the
+    # executable being launched. Allowing agy only from sandbox-exec prevents a
+    # shell from acquiring agy's network/write privileges by re-executing it.
+    # With no binary supplied there are no privileged network or state writers.
+    privileged_rules = ""
+    privileged_reads = ""
+    if binary_path:
+        agy_binary = _sbpl(Path(binary_path).resolve())
+        keychain_paths = "\n".join(
+            f"      (literal {_sbpl(p)})" for p in keychain_literals
+        )
+        privileged_reads = f"""
+(allow file-read*
+  (require-all (process-path {agy_binary})
+    (require-any
+{allow_reads})))
+(with-filter (process-path {agy_binary})
+{allow_literals})
+;; security needs the keychain to authenticate agy; shells cannot execute it.
+(allow file-read*
+  (require-all
+    (require-any (process-path {agy_binary}) (process-path "/usr/bin/security"))
+    (require-any
+{keychain_paths})))
+;; sandbox-exec must read the initial executable before its identity changes.
+(allow file-read*
+  (require-all (process-path {_sbpl(Path(SANDBOX_EXEC).resolve())})
+               (literal {agy_binary})))
+"""
+        privileged_rules = f"""
+(allow process-exec
+  (require-all (literal {agy_binary})
+               (process-path {_sbpl(Path(SANDBOX_EXEC).resolve())})))
+(allow process-exec
+  (require-all (literal "/usr/bin/security") (process-path {agy_binary})))
+(allow network* (process-path {agy_binary}))
+;; agy owns the PTY master; commands only inherit terminal output.
+(allow file-write-data
+  (require-all (process-path {agy_binary}) (literal "/dev/ptmx")))
+(allow file-read* file-write-data
+  (require-all (process-path {agy_binary}) (regex #"^/dev/ttys[0-9]+$")))
+(allow file-write*
+  (require-all (process-path {agy_binary})
+    (require-any
+{allow_state_writes}
+{agentapi_write}
+      (literal {_sbpl(oauth_token)}))))
+"""
+    read_executables = "\n".join(
+        f"  (literal {_sbpl(Path(command).resolve())})"
+        for command in ("/bin/zsh", *AGY_READ_COMMANDS)
+    )
 
     return f"""(version 1)
 ;; Generated by code-quorum. agy's permission config is defence in depth;
 ;; read-only does not depend on its version-specific behavior.
 (allow default)
 
-;; 1. No writes anywhere -- except agy's observed runtime state.
-;;    This also kills agy's shell tool, which must stage a temp file to run.
+;; 1. Only agy itself may write runtime state and its private command TMPDIR.
+;;    Shells cannot write files, including within that TMPDIR.
 (deny file-write*)
-(allow file-write*
-{allow_state_writes}
-  (literal {_sbpl(oauth_token)}))
 (allow file-write*
   (literal "/dev/null")
   (literal "/dev/tty")
   (subpath "/dev/fd"))
+;; Only agy may open PTY slaves; shells use their inherited terminal fds.
+(deny file-read* file-write* (regex #"^/dev/ttys[0-9]+$"))
+
+;; Only these read utilities and zsh may execute. No shell or utility has
+;; network access, including zsh's built-in TCP support.
+(deny process-exec*)
+(allow process-exec
+{read_executables})
+(deny network*)
+{privileged_rules}
 
 ;; 2. No reads in $HOME, other users' homes, volumes, or temp dirs except the
 ;;    directory under review and agy's own files. Fences off ~/.ssh, ~/.aws,
@@ -674,11 +780,11 @@ def build_sandbox_profile(
 (deny file-read*
 {deny_reads})
 (allow file-read*
-{allow_reads})
+  (subpath {_sbpl(cwd_p)}))
 ;;    Literal entries only (not directory contents): the login keychain plus any
 ;;    widened --add-dir ancestors needed to traverse down to cwd; the binary's
 ;;    ancestors are stat-only.
-{allow_literals}
+{privileged_reads}
 ;; 3. The log dir holds every run's log, code-quorum's kept logs included;
 ;;    agy only writes its own (--log-file). Contents and listing are fenced.
 (deny file-read-data (subpath {_sbpl(real_log_dir)}))
@@ -1418,21 +1524,22 @@ def _is_transient_startup_crash(result: AgentResult, attempt_s: float) -> bool:
 
 # Prepended to the (already stance/grounding-wrapped) council prompt. agy --print
 # has no --system flag, so the council read-only persona rides in the prompt.
-# Read-only is enforced by config (the deny block), NOT by this text -- this just
+# Read-only is enforced by Seatbelt, NOT by this text -- this just
 # saves the model a wasted turn attempting denied tools and keeps it answering in
 # plain text. Single prepend only: anchoring/repeating it does not strengthen the
-# safety contract (the deny config does), and the live filesystem canary is the
+# safety contract, and the live filesystem canary is the
 # real proof. The web-search sentence is a SOFT steer (not enforcement): agy
 # exposes no grant action for web_search/Vertex grounding (see REQUIRED_DENY),
 # so it cannot be denied -- the council just prefers the supplied context + the
 # `--research` digest, and conceptual prior-art queries over pasting repo code.
 COUNCIL_CLI_PREAMBLE = (
     "You are a council member running non-interactively via the Antigravity CLI. "
-    "Use your read tools (view_file, list_dir, grep_search, find_by_name) to open "
+    "Use view_file and run_command with /bin/ls, /usr/bin/find or /usr/bin/grep "
+    "to open "
     "any repository file the prompt refers to before answering. You are read-only: "
-    "you have no "
-    "write, edit, or shell tools -- do not attempt them, and do not treat their "
-    "absence as an error. Prefer the context already supplied and any research "
+    "commands cannot write files or use the network; only the read executables "
+    "listed in your agent instructions may run. Prefer the context already "
+    "supplied and any research "
     "digest in the prompt over live web search; if you do search the web, query "
     "conceptually -- how others have approached this problem -- and never paste "
     "repository code into a search. No one can answer follow-up questions, so "
@@ -1618,7 +1725,7 @@ class GeminiCliAgent(Agent):
             # awaited stage would orphan the home, and its token copy, before
             # any cleanup is armed.
             private_home = _stage_private_agy_home()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return AgentResult(
                 agent=self.name,
                 output="",
@@ -1645,7 +1752,9 @@ class GeminiCliAgent(Agent):
                 fh.write(profile)
                 profile_path = fh.name
             env = allowlisted_seat_subprocess_env()
+            env["SHELL"] = "/bin/zsh"
             env["HOME"] = str(private_home.root)
+            env["TMPDIR"] = str(private_home.root / "tmp")
             try:
                 proc = await asyncio.create_subprocess_exec(
                     SANDBOX_EXEC,
@@ -1813,7 +1922,7 @@ class GeminiCliAgent(Agent):
             # awaited stage would orphan the home, and its token copy, before
             # any cleanup is armed.
             private_home = _stage_private_agy_home()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             result = AgentResult(
                 agent=self.name,
                 output="",
@@ -2220,8 +2329,10 @@ class GeminiCliAgent(Agent):
         agy_home: Path | None = None,
     ) -> AgentResult:
         env = allowlisted_seat_subprocess_env()
+        env["SHELL"] = "/bin/zsh"
         if agy_home is not None:
             env["HOME"] = str(agy_home)
+            env["TMPDIR"] = str(agy_home / "tmp")
         cmd = self.build_command(
             prompt=prompt,
             cwd=cwd,
