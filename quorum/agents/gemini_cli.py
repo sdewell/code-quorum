@@ -57,10 +57,10 @@ logger = logging.getLogger(__name__)
 # the previous default, Gemini 3.1 Pro (High), from `agy models` (observed
 # 2026-10-22: every seat run exited 1 with "invalid model selection"). Pro-tier
 # spends quota faster than Flash across a multi-round, multi-seat council, so
-# dial back per run with CODE_QUORUM_GEMINI_MODEL="gemini-3.8-flash-medium"
-# (that slug is verified to route correctly; S moved the recorded Flash choice
-# from High to Medium on 2026-10-22 after High reviews ran 400-545s and one hit
-# the print timeout) or per-instance via GeminiCliAgent(model=...).
+# dial back per run with CODE_QUORUM_GEMINI_MODEL="gemini-4-hydrogen-medium"
+# (S moved the documented quota-saver from Flash to Hydrogen on 2026-11-16; the
+# live verifier proves its routing, see AGY_EXPECTED_BACKEND_LABEL) or
+# per-instance via GeminiCliAgent(model=...).
 DEFAULT_MODEL = "Gemini 4 Argon (High)"
 DEFAULT_MODEL_CATALOG_SLUG = "gemini-4-argon-high"
 
@@ -83,7 +83,7 @@ DEFAULT_MODEL_CATALOG_SLUG = "gemini-4-argon-high"
 # forms of the default stay one model.
 MODEL_ROUTING_ALIASES = {
     DEFAULT_MODEL_CATALOG_SLUG: DEFAULT_MODEL,
-    "gemini-3.8-flash-medium": "Gemini 3.8 Flash (Medium)",
+    "gemini-4-hydrogen-medium": "Gemini 4 Hydrogen (Medium)",
 }
 
 
@@ -305,7 +305,7 @@ REQUIRED_DENY = (
 # 1.5.3 verified 2026-11-08: all 18 live checks passed with the seat searching
 # through the confined run_command shell, including the four shell-refusal
 # canaries (write, unlisted executable, TCP, read outside cwd).
-SEAT_VERIFIED_AGY_VERSION = "1.5.3"
+SEAT_VERIFIED_AGY_VERSION = "1.5.9"
 
 
 def _sbpl(path: str | Path) -> str:
@@ -1183,20 +1183,20 @@ QUOTA_REFLEX_OUTPUT_PREFIX = "[quota reflex:"
 # The claude fallback slug is included because the quota reflex promises the
 # transcript an honest engine name at the exact moment the seat is already
 # degraded -- a silently mis-routed fallback would make that label a lie too.
-# Flash is included because the documented quota-saver slug is normalized to its
-# display form; every alias target must be live-proven before that rewrite can be
-# called safe. Flash tracks the current 3.8 Medium choice; changing it requires
+# Hydrogen is included because the documented quota-saver slug is normalized to
+# its display form; every alias target must be live-proven before that rewrite can
+# be called safe. Hydrogen tracks the current Medium choice; changing it requires
 # rerunning the live verifier before advancing SEAT_VERIFIED_AGY_VERSION.
 # COVERAGE BOUNDARY, stated so the next person does not have to infer it: this
 # dict is exactly the models whose routing is PROVEN: the primary, the documented
-# Flash override, and the automatic quota fallback. Every other configurable
+# Hydrogen override, and the automatic quota fallback. Every other configurable
 # model is UNPROVEN -- membership can show that agy accepts it, but only this live
 # canary detects a silent substitution. Adding an entry costs a real AI Pro turn
 # on every version-verification run, so the line stops at the shipped/documented
 # surface rather than covering the whole catalog.
 AGY_EXPECTED_BACKEND_LABEL = {
     DEFAULT_MODEL: "Gemini 4 Argon (High)",
-    "Gemini 3.8 Flash (Medium)": "Gemini 3.8 Flash (Medium)",
+    "Gemini 4 Hydrogen (Medium)": "Gemini 4 Hydrogen (Medium)",
     AGY_QUOTA_FALLBACK_MODEL: "Claude Opus 5.5 (High)",
 }
 
@@ -1646,6 +1646,7 @@ class GeminiCliAgent(Agent):
         print_timeout: float = GEMINI_CLI_PRINT_TIMEOUT_S,
         model_source: str = "shipped",
         recorded_cli_version: str | None = None,
+        extra_read_dirs: Sequence[str] = (),
     ):
         self.binary = binary
         # Normalized here rather than at the call site so every entry point --
@@ -1666,6 +1667,7 @@ class GeminiCliAgent(Agent):
         # drift check runs at all (see _agy_version's cache for why this
         # never costs a second subprocess).
         self.recorded_cli_version = recorded_cli_version
+        self.extra_read_dirs = tuple(extra_read_dirs)
 
     def build_command(
         self,
@@ -1698,6 +1700,8 @@ class GeminiCliAgent(Agent):
         ]
         if extra_add_dir:
             cmd += ["--add-dir", _validated_quota_fallback_dir(extra_add_dir)]
+        for read_dir in self.extra_read_dirs:
+            cmd += ["--add-dir", str(Path(read_dir).resolve())]
         cmd += [
             "--model",
             canonical_model(model) if model else self.model,
@@ -1943,6 +1947,7 @@ class GeminiCliAgent(Agent):
                 workspace=_non_hidden_workspace(cwd),  # literal-only allow
                 binary_path=binary_path,
                 agy_home=agy_home,
+                extra_read_dirs=self.extra_read_dirs,
             )
             with tempfile.NamedTemporaryFile(
                 "w",
@@ -2124,7 +2129,10 @@ class GeminiCliAgent(Agent):
                         cwd=cwd,
                         workspace=_non_hidden_workspace(cwd),
                         binary_path=binary_path,
-                        extra_read_dirs=[str(request_path.parent)],
+                        extra_read_dirs=[
+                            *self.extra_read_dirs,
+                            str(request_path.parent),
+                        ],
                         agy_home=agy_home,
                     )
                     fd, fallback_profile_path = tempfile.mkstemp(

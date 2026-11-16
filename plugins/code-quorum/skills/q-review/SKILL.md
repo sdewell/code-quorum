@@ -21,12 +21,11 @@ uncommitted). Recognized target forms:
 - `A..B` / `A...B` — an explicit commit range (two-dot literal / three-dot merge-base, PR-like).
 - `all` — the **whole codebase**; agents read the repo at `cwd`. Pair this with `--scope`.
 
-For `pr:N` and range targets, run from a checkout that has the reviewed head
-checked out (a worktree on the PR branch) so file reads and the diff agree.
-When `cwd`'s HEAD is not the reviewed head, the diff is prefixed with a
-working-tree notice telling seats to judge additions from the diff, not the
-tree; without it, seats reading a `main` checkout report the PR's own
-additions as missing.
+For `pr:N` and range targets, `cwd` selects the repository and supplies the
+host's scope doc and project context. The job prepares a separate checkout at
+the reviewed head and a complete diff file for every seat. Local edits in the
+host checkout are excluded from these targets. Branch, `working`, and `all`
+targets continue to read the host checkout.
 
 If the user supplied a `--scope <path>`, capture it for Step 1. When reviewing `all` with **no** scope doc, tell the user a scope doc is strongly recommended and point them at `skills/q-review/references/scope-template.md` (copy it into the repo as `code-quorum-review-scope.md` and pass `--scope code-quorum-review-scope.md`).
 
@@ -68,7 +67,7 @@ Call `mcp__plugin_code-quorum_quorum__q_review_start` (Claude Code) or
 - `verbose`: `false` by default. The council writes **terse** output — no prose padding, `path:line` citations instead of pasted code, and in the **final** round each still-held finding collapses to one `HELD …` line (the agreement count is preserved). Intermediate rounds of an `--extended` run re-list in full so later rounds deliberate from evidence, not stubs. Set `true` only if the user gave `--verbose` (every held finding is re-listed in full each round) — it produces a much larger matrix.
 - `gemini_model`: omit by default. Pass an agy model id (exactly as printed by `agy models`) when the user gave `--gemini-model <id>` or asked for a specific model in the gemini seat — e.g. `claude-opus-5-5-high` to have that seat answer with Claude on the same AI Pro plan (useful when Gemini quota is tight or a Claude perspective is wanted).
 
-You will receive a `job_id` immediately. The agents now review the change in parallel in the background; you cannot see their output yet. This is intentional — the structural anti-bias gate.
+You receive a `job_id` after request validation. For a PR or range, the background job first prepares a clean checkout of the pinned head and a complete diff file, then runs the seats there. Scope and project context come from the original `cwd`. Preparation errors arrive through `q_await`; report the cause without treating it as a completed review. You cannot see seat output yet. This is intentional — the structural anti-bias gate.
 
 If the target has no changes (an empty diff, other than `all`), the job short-circuits and `q_await` returns a "nothing to review" message — surface it and stop; there is nothing to converge on.
 

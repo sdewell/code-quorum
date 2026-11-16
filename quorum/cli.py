@@ -58,6 +58,7 @@ from .research import (
     research_topic,
     validate_sources,
 )
+from .review import pin_review_target, run_pinned_review
 from .roles import ROLES
 
 app = typer.Typer(
@@ -409,6 +410,37 @@ def q_review(
     )
     _require_live_seats(chosen, skipped)
     validated_mode = validate_mode(mode)
+    pinned = _bp(lambda: asyncio.run(pin_review_target(target, target_cwd)))
+    if pinned is not None:
+        scope_text = (
+            _bp(lambda: read_scope_file(resolve_doc_path(str(scope), target_cwd)))
+            if scope
+            else ""
+        )
+        rounds, rotate = resolve_rounds(extended)
+        rounds_results = _bp(
+            lambda: asyncio.run(
+                run_pinned_review(
+                    pinned,
+                    cwd=target_cwd,
+                    agents=chosen,
+                    scope_text=scope_text,
+                    no_context=no_context,
+                    skip_gh=skip_gh,
+                    rounds=rounds,
+                    mode=validated_mode,
+                    rotate=rotate,
+                    verbose=verbose,
+                )
+            )
+        )
+        if rounds_results is None:
+            typer.echo(f"no changes in {pinned.subject} — nothing to review.")
+            return
+        _echo_council_output(rounds_results, skipped)
+        if last_round_all_failed(rounds_results):
+            sys.exit(1)
+        return
     diff_text, context_subject = _bp(
         lambda: asyncio.run(resolve_review_target(target, target_cwd))
     )
@@ -511,7 +543,7 @@ def setup_agy() -> None:
     typer.echo(
         f"The council's Gemini seat is read-only because it runs agy under a "
         f"seatbelt sandbox (model {DEFAULT_MODEL!r}). Conserve quota with: export "
-        "CODE_QUORUM_GEMINI_MODEL=gemini-3.8-flash-medium, or opt out with: "
+        "CODE_QUORUM_GEMINI_MODEL=gemini-4-hydrogen-medium, or opt out with: "
         "export CODE_QUORUM_GEMINI_BACKEND=sdk"
     )
     typer.echo(

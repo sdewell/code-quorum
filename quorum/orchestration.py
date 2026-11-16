@@ -868,6 +868,7 @@ async def run_mode(
     agents: list[Agent],
     context_subject: str,
     phase: str,
+    context_cwd: Path | None = None,
     no_context: bool = False,
     skip_gh: bool = False,
     rounds: int = 1,
@@ -875,7 +876,12 @@ async def run_mode(
     rotate: bool = False,
     verbose: bool = False,
 ) -> list[list[AgentResult]]:
-    ctx = await resolve(context_subject, cwd, no_context=no_context, skip_gh=skip_gh)
+    ctx = await resolve(
+        context_subject,
+        context_cwd if context_cwd is not None else cwd,
+        no_context=no_context,
+        skip_gh=skip_gh,
+    )
     rendered = ctx.render()
     full_prompt = (
         (rendered + "\n\n" if rendered else "") + prompt + output_budget(verbose)

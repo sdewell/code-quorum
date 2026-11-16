@@ -20,6 +20,8 @@ depend on ambient process inference or the server's installation directory.
 | `quorum/cli.py` | Typer CLI — modes, setup, diagnostics, and helper management. |
 | `quorum/hosts.py` | Claude/Codex host profiles: external default roster and stances. |
 | `quorum/orchestration.py` | The `run_mode` funnel: resolve context, build the mode prompt, select agents + roles, resolve a review target. Holds the mode prompts and `AGENT_REGISTRY`. |
+| `quorum/review.py` | PR and range q-reviews: pin the target, run every round on prepared material, clean up. Branch, `working`, and `all` targets still go through `resolve_review_target`. |
+| `quorum/review_material.py` | Builds the prepared material for a pinned target: a detached `cq-<job>` linked worktree filled from raw blobs with a filter-free index, plus the full diff in a sibling directory; idempotent cleanup and lease-based stale reclaim. |
 | `quorum/council.py` | `run_council` — the round-by-round fan-out that returns a `rounds × agents` result matrix; per-agent containment; output/liveness formatting. |
 | `quorum/roles.py` | Cognitive stances (skeptic, architect, …) as per-phase prompt prefixes. |
 | `quorum/context.py` | Project-context assembly (LEARNINGS/CLAUDE.md + git + gh) injected into every prompt. |
@@ -46,7 +48,7 @@ Four deliberation modes share the mode-agnostic spine (`run_mode` → `run_counc
 - `q-plan` — parallel implementation plans (1 round).
 - `q-brainstorm` — divergent ideas, no synthesis (1 round). Research-first by default; `--no-research` opts out.
 - `q-validate` — multi-round critique of a plan file (2 rounds; 4 with `--extended`).
-- `q-review` — multi-round review of **real code changes** (a branch, an open PR, a commit range, or the whole codebase). It reuses the spine unchanged and differs in three places: target ingestion (`resolve_review_target` turns a target spec into byte-capped diff text), an optional `--scope` doc embedded verbatim (`read_scope_file`), and a `review` phase added to the stances. Convergence is inherent (`mode='revise'` + ≥2 rounds), not a flag; Claude synthesizes the verdict + findings table at the SKILL step.
+- `q-review` — multi-round review of **real code changes** (a branch, an open PR, a commit range, or the whole codebase). It reuses the spine unchanged and differs in three places: target ingestion (`resolve_review_target` turns a target spec into byte-capped diff text; PR and range targets go through `quorum/review.py` instead, which gives every seat a prepared worktree and the full diff as a file), an optional `--scope` doc embedded verbatim (`read_scope_file`), and a `review` phase added to the stances. Convergence is inherent (`mode='revise'` + ≥2 rounds), not a flag; Claude synthesizes the verdict + findings table at the SKILL step.
 
 Round count comes from `resolve_rounds(extended)` → 2 by default, 4 (`MAX_ROUNDS`) extended; q-plan/q-brainstorm hardcode 1. Round 1 is independent (no peer output); rounds 2+ inject each agent's own prior plus peers' priors with a `revise`/`critique` instruction; the extended round 3 rotates stances and presents all priors flat.
 
@@ -180,7 +182,7 @@ Claude in the dream council.
 
 - **Byte caps with graceful degradation.** Plan files, scope docs, and review diffs cap at 100 KB; an over-cap diff degrades to a `git diff --stat` / gh-metadata summary that points agents at the working tree — or at `git show <sha>:<path>` when the working tree is known not to hold the reviewed change — rather than failing the run.
 
-- **PR and range reviews warn when cwd diverges from the reviewed head.** `resolve_review_target` compares the working tree's `HEAD` against the reviewed PR/range's head sha; a mismatch (or an unresolvable head) prepends a notice telling the seat to judge the diff text, not the tree, since a seat that opens a file "to verify" against a stale checkout can otherwise report the diff's own additions as missing.
+- **PR and range reviews read prepared material, never the host's checkout.** The host used to pass a `cwd` on `main` with an over-cap diff, so seats without git saw neither the diff nor the change (docs/plans/2026-11-15-review-reads-reviewed-head.md). `quorum/review.py` pins base and head once, and `review_material.py` builds a detached worktree at the head under the system temp directory plus the full diff beside it; every round runs there, and the job removes both at the end. Council context and the scope doc still come from the host's `cwd`, so a reviewed head cannot rewrite the council's instructions. Preparation runs no hook and no filter: `git checkout` and `git archive` both run smudge filters, so files are written from raw blobs and the index is built with every configured filter blanked. The location was chosen by a live read test on every installed seat (`scripts/verify-review-location.py`).
 
 - **One version source.** `pyproject.toml` `[project].version` is canonical;
   `sync_version.py` propagates it to the package, both plugin manifests, and the

@@ -950,3 +950,40 @@ async def test_q_validate_start_forwards_verbose(
     )
     await server.q_await(out["job_id"])
     assert captured["verbose"] is True
+
+
+@pytest.mark.asyncio
+async def test_q_review_explicit_target_runs_inside_job_with_host_scope(
+    tmp_path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from quorum.agents.base import AgentResult
+    from quorum_mcp import server
+
+    scope = tmp_path / "scope.md"
+    scope.write_text("host scope", encoding="utf-8")
+    request = SimpleNamespace(subject="pinned range")
+    seen = {}
+    release = asyncio.Event()
+
+    async def pin(target, cwd):
+        return request
+
+    async def run(request_arg, **kwargs):
+        assert request_arg is request
+        seen.update(kwargs)
+        await release.wait()
+        return [[AgentResult(agent="fake", output="review complete")]]
+
+    monkeypatch.setattr(server, "pin_review_target", pin, raising=False)
+    monkeypatch.setattr(server, "run_pinned_review", run, raising=False)
+    started = await server.q_review_start(
+        target="A..B", cwd=str(tmp_path), scope_path="scope.md"
+    )
+    assert "job_id" in started
+    release.set()
+    output = await server.q_await(started["job_id"])
+    assert seen["cwd"] == tmp_path
+    assert seen["scope_text"] == "host scope"
+    assert "review complete" in output

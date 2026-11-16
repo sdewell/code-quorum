@@ -121,7 +121,10 @@ On a Codex host, Claude and Gemini run through a narrowly scoped LaunchAgent
 helper because their containment cannot start inside Codex's outer sandbox.
 The helper accepts only those two seat types, checks that the requested working
 directory is under an allowed root, and rejects incompatible protocol versions
-before queueing a request. It also checks each request at the boundary: a Claude
+before queueing a request. Protocol 3 adds the review diff directory as an
+extra Gemini read root; the helper accepts it only when it is the exact,
+non-symlink `artifact/` sibling of a registered `cq-*` worktree, and an older
+helper is refused rather than allowed to drop the grant. It also checks each request at the boundary: a Claude
 effort outside the known set is refused before any process starts, a requested
 timeout is capped at 900 seconds, and at most eight claimed requests run at
 once. A client that gives up leaves a marker in the spool's `cancel` directory,
@@ -143,7 +146,11 @@ OpenRouter `chunkTimeout` to `90000` milliseconds, `reasoning.effort` to `medium
 sets `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_PURE=1`. The generated
 council agent permits only `Read`, `glob`, and `list`; it denies shell, write,
 and edit tools. Reads of `.env` and `.env.*` are denied while `.env.example`
-remains available.
+remains available. Reads outside the workspace are denied
+(`external_directory`), with one exception for a PR or range review: that
+run's configuration allows a read of the exact review diff file, and other
+files in the same directory stay denied. Each run writes its own copy of the
+configuration, so concurrent reviews do not share grants.
 
 OpenCode persists its session database under the isolated HOME. Failed or empty
 runs also retain raw stdout/stderr under
@@ -204,8 +211,22 @@ sandbox to fence that read scope; it refuses to run for such a `cwd` instead.
 A bare `q-review` compares the branch with the default-branch merge-base and
 includes committed work, uncommitted tracked changes, and a list of untracked
 filenames. An explicit range such as `main...HEAD` or a target such as `pr:123`
-bounds the prepared diff only; it does not restrict the external seats'
-read-only access to `cwd`.
+is reviewed from prepared material, not from the host's checkout: Code Quorum
+pins the base and head commits, fetches any missing commit into per-job refs
+(`refs/code-quorum/<job>/`, with no `FETCH_HEAD` write), and builds a detached
+linked worktree named `cq-<job>` under the system temp directory, with the
+full diff in a sibling `artifact/` directory. The seats run with that
+worktree as `cwd`; council context and the scope doc are read from the host's
+`cwd` before the switch. Preparation strips `GIT_*` variables, points
+`core.hooksPath` at an empty directory, disables fsmonitor and submodule
+recursion, sets `GIT_LFS_SKIP_SMUDGE=1`, writes files from raw blobs, and
+builds the index with every configured `filter.<name>` driver blanked, so no
+hook or filter runs because of the reviewed content. A PR URL that names
+another repository is refused. The job removes the worktree, its
+registration, the artifact, and the per-job refs when it ends; a lease in
+the registration lets a later review reclaim a crashed job's leftovers. These
+targets bound what is prepared; the target does not restrict the external
+seats' read-only access to their `cwd`, the prepared worktree.
 
 Code Quorum does not enforce universal `cwd` read confinement. The Claude,
 Codex, and OpenCode seats have no Code Quorum path fence. Gemini's Seatbelt

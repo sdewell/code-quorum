@@ -1,4 +1,5 @@
 import asyncio
+import fnmatch
 import json
 import logging
 import os
@@ -8,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from ..model_config import (
@@ -360,18 +362,36 @@ _PROVIDER_ORDER: dict[str, list[str]] = {
     "deepseek/deepseek-v4.1-flash": ["novita", "parasail"],
 }
 
-# Per-model output-token cap, passed as OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX.
-# opencode 1.18.25 otherwise sends a fixed `max_tokens: 32000` (reasoning and
-# answer together): its code is `min(model.limit.output, env || 32000)`, so a
-# per-model `limit.output` can lower the cap but never raise it. Wire capture
-# 2026-09-17 (docs/adr/0002): the env var alone moved the sent max_tokens from
-# 32000 to its value. 256,000 sits under every pinned backend's published
-# ceiling (Novita 393,216, Parasail 943,718); the live test
-# tests/test_opencode_output_cap.py re-checks that against OpenRouter. Only a
-# model with a _PROVIDER_ORDER pin gets a cap, because an unpinned model could
-# route to a host below it.
+# Per-model output-token cap, passed as OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX
+# and ALSO written as the model's `limit.output` in the sandbox opencode.json
+# (_model_limit). opencode otherwise sends a fixed `max_tokens: 32000`
+# (reasoning and answer together). Its code is `min(model.limit.output,
+# env || 32000)` (the same function in 1.18.25 and 1.19.5), so the env var
+# raises the cap only up to the model's `limit.output`; a lower one wins.
+#
+# Wire captures (docs/adr/0002):
+#   - 1.18.25, 2026-09-17: the env var alone moved the sent max_tokens from
+#     32000 to its value (no `limit.output` was in effect for the model).
+#   - 1.19.5, 2026-11-15: the same config sent `max_tokens: 131072`, not
+#     256000. `opencode models openrouter --verbose` under the sandbox HOME
+#     lists `limit.output: 131072` for this model, so the min() lowered the
+#     cap. Adding `limit: {context: 1048576, output: 256000}` to the model
+#     entry replaced the database value, and the wire carried 256000.
+#     `limit.context` is required once `limit` is present (opencode rejects
+#     the config with "Missing key ...limit.context"); 1,048,576 is the
+#     database's own value, which opencode also uses for compaction.
+#
+# 256,000 sits under every pinned backend's published ceiling (Novita 393,216,
+# Parasail 943,718); the live test tests/test_opencode_output_cap.py re-checks
+# that against OpenRouter. Only a model with a _PROVIDER_ORDER pin gets a cap,
+# because an unpinned model could route to a host below it.
 _OUTPUT_TOKEN_MAX: dict[str, int] = {
     "deepseek/deepseek-v4.1-flash": 256_000,
+}
+
+# Context window written next to the output cap (opencode requires both keys).
+_CONTEXT_WINDOW: dict[str, int] = {
+    "deepseek/deepseek-v4.1-flash": 1_048_576,
 }
 
 # Per-model OpenRouter `reasoning.effort`. Only for models where the knob was
@@ -406,6 +426,15 @@ def _model_options(model_id: str) -> dict:
     return options
 
 
+def _model_limit(model_id: str) -> dict | None:
+    """The `limit` block that replaces opencode's database limits for a capped
+    model, or None when the model has no cap."""
+    cap = _OUTPUT_TOKEN_MAX.get(model_id)
+    if cap is None:
+        return None
+    return {"context": _CONTEXT_WINDOW[model_id], "output": cap}
+
+
 def _build_opencode_config(model: str) -> dict | None:
     """Build the sandbox opencode.json for an OpenRouter model. Three pins:
 
@@ -430,13 +459,17 @@ def _build_opencode_config(model: str) -> dict | None:
         return None
     model_id = model[len(_OPENROUTER_PREFIX) :]
     options: dict = {"chunkTimeout": OPENROUTER_CHUNK_TIMEOUT_MS}
+    model_entry: dict = {"options": _model_options(model_id)}
+    limit = _model_limit(model_id)
+    if limit is not None:
+        model_entry["limit"] = limit
     return {
         "$schema": "https://opencode.ai/config.json",
         "small_model": DEFAULT_SMALL_MODEL,
         "provider": {
             "openrouter": {
                 "options": options,
-                "models": {model_id: {"options": _model_options(model_id)}},
+                "models": {model_id: model_entry},
             }
         },
     }
@@ -559,17 +592,58 @@ def _relay_config_content(base_url: str) -> str:
     return json.dumps({"provider": {"openrouter": {"options": {"baseURL": base_url}}}})
 
 
+def _artifact_permissions(files: Sequence[str], cwd: str) -> dict:
+    """Allow exact artifacts through OpenCode's two external-read checks.
+
+    OpenCode 1.19.5 asks external_directory for the file's parent glob, then
+    read for its worktree-relative path. A directory gate alone would expose
+    neighboring files through council's default read allow. Deny outside reads
+    before adding exact file rules. All grants live in this process's config.
+    """
+    external = {"*": "deny"}
+    read = {
+        "*": "allow",
+        "*.env": "deny",
+        "*.env.*": "deny",
+        "*.env.example": "allow",
+        "../*": "deny",
+        "/*": "deny",
+    }
+    root = Path(cwd).resolve()
+    for raw in files:
+        path = Path(raw).expanduser().resolve()
+        value = str(path)
+        if any(char in value for char in "*?\\"):
+            raise ValueError(f"extra read file contains a wildcard: {path}")
+        if not path.is_file():
+            raise ValueError(f"extra read file is not a regular file: {path}")
+        if (
+            fnmatch.fnmatchcase(value, "*.env") or fnmatch.fnmatchcase(value, "*.env.*")
+        ) and not fnmatch.fnmatchcase(value, "*.env.example"):
+            raise ValueError(
+                f"extra read file matches a protected .env pattern: {path}"
+            )
+        external[str(path.parent / "*")] = "allow"
+        read[os.path.relpath(path, root)] = "allow"
+        read[value] = "allow"
+    return {"external_directory": external, "read": read}
+
+
 def _build_subprocess_env(
     sandbox_home: Path,
     api_key: str,
     base: dict[str, str] | None = None,
     relay_base_url: str | None = None,
     model: str | None = None,
+    cwd: str | None = None,
+    extra_read_files: Sequence[str] = (),
 ) -> dict[str, str]:
     """Construct the minimal opencode environment and pin its private HOME.
     `relay_base_url`, when set, routes the openrouter provider through the
     served-backend relay (see _relay_config_content). `model`, when it has an
-    _OUTPUT_TOKEN_MAX entry, raises opencode's fixed 32,000 output cap."""
+    _OUTPUT_TOKEN_MAX entry, raises opencode's fixed 32,000 output cap.
+    `extra_read_files` adds exact artifact reads to the per-process council
+    config; the shared sandbox agent and provider config do not hold grants."""
     env = allowlisted_seat_subprocess_env(base=base)
     env["HOME"] = str(sandbox_home)
     env["OPENROUTER_API_KEY"] = api_key
@@ -578,8 +652,19 @@ def _build_subprocess_env(
         cap = _OUTPUT_TOKEN_MAX.get(model[len(_OPENROUTER_PREFIX) :])
         if cap is not None:
             env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] = str(cap)
-    if relay_base_url is not None:
-        env["OPENCODE_CONFIG_CONTENT"] = _relay_config_content(relay_base_url)
+    if relay_base_url is not None or extra_read_files:
+        config = (
+            json.loads(_relay_config_content(relay_base_url))
+            if relay_base_url is not None
+            else {}
+        )
+        if extra_read_files:
+            if cwd is None:
+                raise ValueError("extra read files require the seat working directory")
+            config["agent"] = {
+                "council": {"permission": _artifact_permissions(extra_read_files, cwd)}
+            }
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
     return env
 
 
@@ -848,6 +933,7 @@ class OpenCodeAgent(Agent):
         binary: str = "opencode",
         model: str = DEFAULT_MODEL,
         model_source: str = "shipped",
+        extra_read_files: Sequence[str] = (),
     ):
         self.binary = binary
         self.model = model
@@ -857,6 +943,7 @@ class OpenCodeAgent(Agent):
         # only when the model actually came from a recorded choice (see
         # run()) -- mirrors the gemini seat's model_source precedent.
         self.model_source = model_source
+        self.extra_read_files = tuple(extra_read_files)
 
     def build_command(self, prompt: str, cwd: str) -> list[str]:
         # Point --dir at the caller's repo so the read-only council agent can
@@ -974,6 +1061,8 @@ class OpenCodeAgent(Agent):
             api_key,
             relay_base_url=relay.base_url if relay is not None else None,
             model=self.model,
+            cwd=cwd,
+            extra_read_files=self.extra_read_files,
         )
         cmd = self.build_command(prompt=prompt, cwd=cwd)
         # Retry only an empty completion (OPENCODE_NO_OUTPUT_RC) -- a transient
@@ -1082,6 +1171,13 @@ class OpenCodeAgent(Agent):
                     _session_id_from_stdout(stdout_b),
                 )
                 if recovered is not None and len(recovered) > len(text):
+                    # Issue #45: the countable trace that tells us when a new
+                    # opencode no longer needs this workaround.
+                    logger.warning(
+                        "opencode: recovered %d chars from db (stdout had %d)",
+                        len(recovered),
+                        len(text),
+                    )
                     text = recovered
             if returncode == 0 and json_error:
                 returncode = 1

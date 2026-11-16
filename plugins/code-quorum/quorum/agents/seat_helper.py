@@ -5,11 +5,13 @@ import contextlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -38,7 +40,7 @@ from .gemini_cli import DEFAULT_MODEL as GEMINI_DEFAULT_MODEL
 HELPER_UNAVAILABLE_RC = 5
 HELPER_TIMEOUT_RC = 124
 HELPER_LABEL = "com.code-quorum.seat-helper"
-HELPER_PROTOCOL_VERSION = 2
+HELPER_PROTOCOL_VERSION = 3
 CODEX_PLUGIN_CACHE = Path("~/.codex/plugins/cache").expanduser()
 RESULT_TTL_S = 300.0
 # Cap on a request's timeout_s. Mirrors quorum.council.AGENT_TIMEOUT_S, which
@@ -233,6 +235,64 @@ def cwd_allowed_error(cwd: str, roots: tuple[Path, ...]) -> str | None:
         f"{_ALLOWED_ROOTS_ENV} before starting the host; on Codex, reinstall "
         "the seat helper with --allowed-root as well."
     )
+
+
+def _validated_extra_read_dirs(
+    raw: Any, cwd: str, roots: tuple[Path, ...]
+) -> tuple[str, ...]:
+    """Permit rooted paths or the owned sibling artifact of a review worktree."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("extra read dirs must be a list of absolute directories")
+    result: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not Path(item).is_absolute():
+            raise ValueError("extra read dirs must be absolute directories")
+        candidate = Path(item)
+        path = candidate.resolve()
+        if not path.is_dir():
+            raise ValueError(f"extra read dir is not a directory: {candidate}")
+        if _under_any(path, roots):
+            result.append(str(path))
+            continue
+        worktree = Path(cwd).resolve()
+        expected = worktree.parent / "artifact"
+        if (
+            path != expected
+            or candidate != path
+            or candidate.is_symlink()
+            or re.fullmatch(r"cq-[A-Za-z0-9_-]{1,64}", worktree.name) is None
+        ):
+            raise ValueError(f"extra read dir is outside allowed roots: {candidate}")
+        git = _git_binary()
+        dirs = (
+            _git_query(
+                git,
+                worktree,
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+            )
+            if git is not None
+            else None
+        )
+        lines = dirs.splitlines() if dirs is not None else []
+        if len(lines) != 3:
+            raise ValueError("extra read dir requires a registered review worktree")
+        top, registration, common = (Path(line).resolve() for line in lines)
+        if (
+            top != worktree
+            or not _under_any(common, roots)
+            or registration != common / "worktrees" / worktree.name
+            or Path((registration / "gitdir").read_text().strip()).resolve()
+            != worktree / ".git"
+        ):
+            raise ValueError("extra read dir requires a matching review registration")
+        result.append(str(path))
+    return tuple(dict.fromkeys(result))
 
 
 def _ensure_spool(spool: Path) -> None:
@@ -519,6 +579,7 @@ class SeatHelperAgent(Agent):
         timeout_s: float = _HELPER_DEFAULT_TIMEOUT_S,
         spool_dir: Path | None = None,
         poll_interval: float = 0.2,
+        extra_read_dirs: Sequence[str] = (),
     ) -> None:
         if seat not in _SUPPORTED_SEATS:
             raise ValueError(f"unknown helper seat {seat!r}")
@@ -532,6 +593,7 @@ class SeatHelperAgent(Agent):
         self.timeout_s = _effective_timeout_s(timeout_s)
         self.spool_dir = spool_dir
         self.poll_interval = poll_interval
+        self.extra_read_dirs = tuple(extra_read_dirs)
 
     async def run(self, prompt: str, cwd: str) -> AgentResult:
         return await self._submit(
@@ -545,6 +607,7 @@ class SeatHelperAgent(Agent):
                 "model_source": self.model_source,
                 "recorded_cli_version": self.recorded_cli_version,
                 "timeout_s": self.timeout_s,
+                "extra_read_dirs": list(self.extra_read_dirs),
             }
         )
 
@@ -665,6 +728,7 @@ async def run_via_helper(
     timeout_s: float,
     spool_dir: Path | None = None,
     poll_interval: float = 0.2,
+    extra_read_dirs: Sequence[str] = (),
 ) -> AgentResult:
     """Thin delegate kept for direct callers (tests exercise the polling
     knobs -- poll_interval, spool_dir -- without going through
@@ -679,6 +743,7 @@ async def run_via_helper(
         timeout_s=timeout_s,
         spool_dir=spool_dir,
         poll_interval=poll_interval,
+        extra_read_dirs=extra_read_dirs,
     )
     return await agent.run(prompt, cwd)
 
@@ -754,6 +819,23 @@ async def _run_request(
             returncode=1,
             unavailable_reason="seat helper",
         )
+    try:
+        extra_read_dirs = await asyncio.to_thread(
+            _validated_extra_read_dirs,
+            payload.get("extra_read_dirs"),
+            cwd,
+            allowed_roots,
+        )
+        if extra_read_dirs and seat != "gemini":
+            raise ValueError("extra read dirs are supported only for the gemini seat")
+    except (OSError, ValueError) as exc:
+        return AgentResult(
+            agent=seat,
+            output="",
+            error=f"invalid extra read directory request: {exc}",
+            returncode=1,
+            unavailable_reason="seat helper",
+        )
     default_model = CLAUDE_DEFAULT_MODEL if seat == "claude" else GEMINI_DEFAULT_MODEL
     model = str(payload.get("model") or default_model)
     model_source = str(payload.get("model_source") or "shipped")
@@ -785,6 +867,7 @@ async def _run_request(
             print_timeout=timeout_s,
             model_source=model_source,
             recorded_cli_version=recorded_cli_version,
+            extra_read_dirs=extra_read_dirs,
         )
         if operation == "auth-check":
             try:

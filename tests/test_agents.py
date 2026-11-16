@@ -1889,7 +1889,7 @@ def test_opencode_recover_text_from_db_handles_special_chars_in_path(
 
 @pytest.mark.asyncio
 async def test_opencode_run_prefers_longer_db_text_over_short_stub(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     # opencode #31435 truncated variant: stdout carries a short stub answer but
     # the DB holds the full answer. The adapter must prefer the longer DB copy
@@ -1929,10 +1929,14 @@ async def test_opencode_run_prefers_longer_db_text_over_short_stub(
         opencode_mod, "communicate_lines_or_kill", _short_stub, raising=False
     )
 
-    result = await OpenCodeAgent().run(prompt="x", cwd="/tmp")
+    with caplog.at_level("WARNING", logger=opencode_mod.__name__):
+        result = await OpenCodeAgent().run(prompt="x", cwd="/tmp")
 
     assert result.output == "the full recovered answer that is much longer"
     assert result.returncode == 0
+    # Issue #45: a recovery must leave a countable trace, so the workaround can
+    # be retired once a new opencode shows zero recoveries.
+    assert "opencode: recovered 45 chars from db (stdout had 4)" in caplog.text
 
 
 def test_opencode_extract_text_skips_non_dict_part() -> None:

@@ -1039,3 +1039,38 @@ def test_select_agents_explicit_roster_without_skip_disabled_still_runs_it() -> 
     chosen, skipped = select_agents(["codex", "gemini"], host="claude")
     assert [a.name for a in chosen] == ["codex", "gemini"]
     assert skipped == []
+
+
+@pytest.mark.asyncio
+async def test_run_mode_reads_context_from_host_but_runs_seats_in_review_tree(
+    tmp_path, monkeypatch
+) -> None:
+    from quorum import orchestration
+    from quorum.context import ContextBlock
+
+    host = tmp_path / "host"
+    reviewed = tmp_path / "reviewed"
+    seen = {}
+
+    async def resolve_context(subject, cwd, **kwargs):
+        seen["context_cwd"] = cwd
+        return ContextBlock(git_branch="trusted-host")
+
+    async def run_seats(**kwargs):
+        seen["seat_cwd"] = kwargs["cwd"]
+        seen["prompt"] = kwargs["prompt"]
+        return []
+
+    monkeypatch.setattr(orchestration, "resolve", resolve_context)
+    monkeypatch.setattr(orchestration, "run_council", run_seats)
+    await run_mode(
+        prompt="Review pinned material",
+        cwd=reviewed,
+        context_cwd=host,
+        agents=[],
+        context_subject="PR review",
+        phase="review",
+    )
+    assert seen["context_cwd"] == host
+    assert seen["seat_cwd"] == str(reviewed)
+    assert "trusted-host" in seen["prompt"]

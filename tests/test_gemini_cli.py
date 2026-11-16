@@ -1944,7 +1944,7 @@ def test_resolved_backend_labels_reads_routing_from_the_log(tmp_path: Path) -> N
     [
         ("gemini-3.1-pro-high", "Gemini 3.1 Pro (High)"),
         ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
-        ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
+        ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
         ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
         ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
     ],
@@ -2908,10 +2908,10 @@ def test_factory_default_model_is_pro() -> None:  # conftest clears the env
 def test_factory_model_override(monkeypatch) -> None:
     # CODE_QUORUM_GEMINI_MODEL lets the user dial back to Flash (or any model)
     # without a code change -- the quota-adjust lever.
-    monkeypatch.setenv("CODE_QUORUM_GEMINI_MODEL", "gemini-3.8-flash-medium")
+    monkeypatch.setenv("CODE_QUORUM_GEMINI_MODEL", "gemini-4-hydrogen-medium")
     agent = make_gemini_agent()
     assert isinstance(agent, GeminiCliAgent)
-    assert agent.model == "Gemini 3.8 Flash (Medium)"
+    assert agent.model == "Gemini 4 Hydrogen (Medium)"
 
 
 def test_factory_model_env_override_empty_falls_back_to_default(monkeypatch) -> None:
@@ -2945,10 +2945,10 @@ def test_pro_slug_alias_is_case_insensitive() -> None:
     assert agent.model == gc.DEFAULT_MODEL
 
 
-def test_advertised_flash_slug_is_rewritten_to_its_display_name() -> None:
-    agent = GeminiCliAgent(model="gemini-3.8-flash-medium")
+def test_advertised_hydrogen_slug_is_rewritten_to_its_display_name() -> None:
+    agent = GeminiCliAgent(model="gemini-4-hydrogen-medium")
 
-    assert agent.model == "Gemini 3.8 Flash (Medium)"
+    assert agent.model == "Gemini 4 Hydrogen (Medium)"
 
 
 def test_a_padded_misrouting_slug_is_still_rewritten() -> None:
@@ -3045,7 +3045,7 @@ def test_select_agents_gemini_cli_flag(monkeypatch) -> None:
 def test_factory_model_override_param_beats_env(monkeypatch) -> None:
     # The param is the per-invocation ask ("use Claude for this run"); the env
     # var is ambient session state. Explicit beats ambient.
-    monkeypatch.setenv("CODE_QUORUM_GEMINI_MODEL", "gemini-3.8-flash-medium")
+    monkeypatch.setenv("CODE_QUORUM_GEMINI_MODEL", "gemini-4-hydrogen-medium")
     agent = make_gemini_agent(model_override="claude-opus-4-6-thinking")
     assert isinstance(agent, GeminiCliAgent)
     assert agent.model == "claude-opus-4-6-thinking"
@@ -3141,10 +3141,10 @@ def test_factory_env_override_source_is_env_not_recorded(
         "gemini", {"model": "recorded-model", "cli_version": "1.1.8"}, path
     )
     monkeypatch.setattr(mc, "CONFIG_PATH", path)
-    monkeypatch.setenv("CODE_QUORUM_GEMINI_MODEL", "gemini-3.8-flash-medium")
+    monkeypatch.setenv("CODE_QUORUM_GEMINI_MODEL", "gemini-4-hydrogen-medium")
     agent = make_gemini_agent()
     assert isinstance(agent, GeminiCliAgent)
-    assert agent.model == "Gemini 3.8 Flash (Medium)"
+    assert agent.model == "Gemini 4 Hydrogen (Medium)"
     assert agent.model_source == "env"
     # The version-drift check is keyed off recorded_choice() alone, same as
     # codex/opencode -- it fires regardless of which source won the model.
@@ -3959,3 +3959,44 @@ def test_is_logged_in_accepts_agy_token_without_legacy_creds(
     token.parent.mkdir(parents=True)
     token.write_text("TOKEN")
     assert _gc._is_logged_in() is True
+
+
+def test_review_artifact_read_grant_survives_quota_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr(gc, "AGY_STARTUP_CRASH_WINDOW_S", 0.0)
+    spawns = _patch_run_seams_sequenced(
+        monkeypatch,
+        [(1, b"", AGY_CRASH_STDERR), (0, b"answer", b"")],
+        tmp_path,
+    )
+    _patch_run_logs(
+        monkeypatch,
+        tmp_path,
+        quota_attempts={1},
+        labels=[gc.DEFAULT_MODEL, gc.AGY_QUOTA_FALLBACK_MODEL],
+    )
+    artifact = tmp_path / "artifact"
+    artifact.mkdir()
+    profiles = []
+    real_builder = gc.build_sandbox_profile
+
+    def capture_profile(**kwargs):
+        profile = real_builder(**kwargs)
+        profiles.append(profile)
+        return profile
+
+    monkeypatch.setattr(gc, "build_sandbox_profile", capture_profile)
+    agent = gc.GeminiCliAgent(extra_read_dirs=(str(artifact),))
+    result = asyncio.run(agent.run("review the artifact", "/r"))
+
+    assert result.returncode == 0
+    assert len(profiles) == 2
+    for profile, argv in zip(profiles, spawns, strict=True):
+        assert f'(subpath "{artifact.resolve()}")' in profile
+        assert str(artifact.resolve()) in [
+            argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"
+        ]
+        writes = "\n".join(
+            line for line in profile.splitlines() if "file-write" in line
+        )
+        assert str(artifact.resolve()) not in writes
+    assert len([arg for arg in spawns[1] if arg == "--add-dir"]) == 3

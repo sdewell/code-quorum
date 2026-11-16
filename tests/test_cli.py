@@ -877,3 +877,114 @@ def test_q_plan_partial_disable_reports_skipped_seat_on_cli(monkeypatch) -> None
 
     assert result.exit_code == 0, result.output
     assert "codex (disabled, skipped)" in result.output
+
+
+def test_q_review_explicit_target_uses_pinned_runner(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    import quorum.cli as cli
+    from quorum.agents.base import AgentResult
+
+    seen = {}
+    scope = tmp_path / "scope.md"
+    scope.write_text("host scope", encoding="utf-8")
+    request = SimpleNamespace(subject="pinned range")
+
+    async def pin(target, cwd):
+        assert target == "A..B"
+        assert cwd == tmp_path
+        return request
+
+    async def run(request_arg, **kwargs):
+        assert request_arg is request
+        seen.update(kwargs)
+        return [[AgentResult(agent="fake", output="review complete")]]
+
+    monkeypatch.setattr(cli, "pin_review_target", pin, raising=False)
+    monkeypatch.setattr(cli, "run_pinned_review", run, raising=False)
+    result = runner.invoke(
+        app,
+        ["q-review", "A..B", "--cwd", str(tmp_path), "--scope", str(scope)],
+    )
+    assert result.exit_code == 0, result.output
+    assert seen["cwd"] == tmp_path
+    assert seen["scope_text"] == "host scope"
+    assert "review complete" in result.output
+
+
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+def test_pinned_review_surfaces_read_prepared_files_and_host_scope(
+    tmp_path, monkeypatch, surface
+) -> None:
+    import asyncio
+
+    from quorum import review
+    from quorum.agents import Agent
+    from quorum_mcp import jobs, server
+    from tests.test_review_material import git, simple_repo
+
+    repo, base, head = simple_repo(tmp_path)
+    git(repo, "checkout", "--detach", base)
+    (repo / "scope.md").write_text("host-only scope", encoding="utf-8")
+    seen = []
+    expected = git(repo, "show", f"{head}:a.txt")
+
+    class Reader(Agent):
+        name = "reader"
+
+        async def run(self, prompt, cwd):
+            tree = Path(cwd)
+            match = re.search(r"Full diff artifact: ([^\n]+)", prompt)
+            assert match is not None
+            artifact = Path(match[1])
+            assert tree != repo
+            assert (tree / "a.txt").read_text() == expected
+            assert "host-only scope" in prompt
+            assert artifact.read_text()
+            seen.append((tree, artifact))
+            return AgentResult(agent=self.name, output="read pinned inputs")
+
+    async def run_with_test_location(request, **kwargs):
+        return await review.run_pinned_review(
+            request, location=tmp_path / "prepared", **kwargs
+        )
+
+    module = cli_mod if surface == "cli" else server
+    monkeypatch.setattr(module, "select_agents", lambda *a, **kw: ([Reader()], []))
+    monkeypatch.setattr(module, "run_pinned_review", run_with_test_location)
+    if surface == "cli":
+        result = runner.invoke(
+            app,
+            [
+                "q-review",
+                f"{base}..{head}",
+                "--cwd",
+                str(repo),
+                "--scope",
+                "scope.md",
+                "--no-context",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        output = result.output
+    else:
+        monkeypatch.setattr(server, "active_allowed_roots", lambda: (tmp_path,))
+
+        async def workflow():
+            jobs._reset_for_tests()
+            try:
+                started = await server.q_review_start(
+                    target=f"{base}..{head}",
+                    cwd=str(repo),
+                    scope_path="scope.md",
+                    no_context=True,
+                )
+                return await server.q_await(started["job_id"])
+            finally:
+                jobs._reset_for_tests()
+
+        output = asyncio.run(workflow())
+    assert "read pinned inputs" in output
+    assert len(seen) == 2
+    assert all(not tree.exists() and not artifact.exists() for tree, artifact in seen)
+    assert git(repo, "rev-parse", "HEAD").strip() == base

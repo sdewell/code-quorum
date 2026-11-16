@@ -47,6 +47,7 @@ from quorum.research import (
     format_digest,
     research_topic,
 )
+from quorum.review import pin_review_target, run_pinned_review
 
 from .jobs import await_job, start_job
 
@@ -353,6 +354,11 @@ async def q_review_start(
     with `scope_path`). An empty diff (other than 'all') short-circuits: the
     job returns a 'nothing to review' message without running the council.
 
+    PR and range targets prepare a pinned checkout and complete diff inside
+    the background job. Preparation errors arrive through q_await. Scope and
+    project context are read from the original cwd; local edits there do not
+    change the pinned target.
+
     `scope_path`, when supplied, points at a scope doc declaring what is
     in/out-of-scope and which risks are accepted; it is embedded verbatim so
     the council does not converge on out-of-bounds findings.
@@ -381,6 +387,38 @@ async def q_review_start(
     chosen, skipped = select_agents(agents, roles, gemini_model=gemini_model, host=host)
     if not chosen:
         return await _no_live_seats_job(skipped)
+    pinned = await pin_review_target(target, target_cwd)
+    if pinned is not None:
+        scope_text = (
+            read_scope_file(resolve_doc_path(scope_path, target_cwd))
+            if scope_path
+            else ""
+        )
+        validated_mode = validate_mode(mode)
+        rounds, rotate = resolve_rounds(extended)
+
+        async def run_review_job() -> str:
+            results = await run_pinned_review(
+                pinned,
+                cwd=target_cwd,
+                agents=chosen,
+                scope_text=scope_text,
+                no_context=no_context,
+                skip_gh=skip_gh,
+                rounds=rounds,
+                mode=validated_mode,
+                rotate=rotate,
+                verbose=verbose,
+            )
+            if results is None:
+                return f"no changes in {pinned.subject} — nothing to review."
+            return (
+                format_liveness(results, skipped=skipped)
+                + "\n\n"
+                + format_rounds(results)
+            )
+
+        return {"job_id": await start_job(run_review_job())}
     diff_text, context_subject = await resolve_review_target(target, target_cwd)
     if diff_text == "":
         # Empty-diff short-circuit — uniform {"job_id"} contract: the SKILL's

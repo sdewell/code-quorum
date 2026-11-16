@@ -91,7 +91,7 @@ def test_helper_current_protocol_is_compatible(tmp_path: Path) -> None:
         },
     )
 
-    assert sh.HELPER_PROTOCOL_VERSION == 2
+    assert sh.HELPER_PROTOCOL_VERSION == 3
     assert sh.helper_compatibility_error(spool) is None
 
 
@@ -287,8 +287,10 @@ def test_cwd_allowed_error_judges_a_separate_git_dir_by_the_git_dir(
     assert f"a worktree of {store_outside.resolve()}" in error
 
 
-def test_helper_v1_is_rejected_after_auth_check_operation_was_added(
+@pytest.mark.parametrize("version", [1, 2])
+def test_helper_rejects_protocol_without_artifact_grants(
     tmp_path: Path,
+    version: int,
 ) -> None:
     spool = tmp_path / "spool"
     sh._ensure_spool(spool)
@@ -297,14 +299,14 @@ def test_helper_v1_is_rejected_after_auth_check_operation_was_added(
         {
             "pid": os.getpid(),
             "heartbeat_at": time.time(),
-            "protocol_version": 1,
+            "protocol_version": version,
         },
     )
 
     error = sh.helper_compatibility_error(spool)
 
     assert error is not None
-    assert "protocol version 1 is incompatible; expected 2" in error
+    assert f"protocol version {version} is incompatible; expected 3" in error
     assert "install-seat-helper-launchagent" in error
 
 
@@ -968,3 +970,84 @@ def test_helper_wrapper_waits_for_gemini_agent_own_timeout(
 
     assert result.returncode == 124
     assert result.error == "agent-own-timeout"
+
+
+def test_helper_roundtrip_preserves_review_artifact_grant(monkeypatch, tmp_path):
+    root = tmp_path / "Code"
+    worktree = tmp_path / "jobs" / "run1" / "cq-run1"
+    _repo_with_linked_worktree(root / "repo", worktree)
+    artifact = worktree.parent / "artifact"
+    artifact.mkdir()
+    captured = {}
+
+    async def run_gemini(self, prompt, cwd):
+        captured["dirs"] = self.extra_read_dirs
+        return AgentResult(agent="gemini", output="read artifact")
+
+    async def submit(self, payload):
+        captured["payload"] = payload
+        return await sh._run_request(payload, allowed_roots=(root.resolve(),))
+
+    monkeypatch.setattr(sh.GeminiCliAgent, "run", run_gemini)
+    monkeypatch.setattr(sh.SeatHelperAgent, "_submit", submit)
+    agent = sh.SeatHelperAgent(
+        seat="gemini",
+        model="Gemini 4 Hydrogen (Medium)",
+        extra_read_dirs=(str(artifact),),
+    )
+    result = asyncio.run(agent.run("read artifact", str(worktree)))
+
+    assert result.returncode == 0
+    assert captured["payload"]["extra_read_dirs"] == [str(artifact.resolve())]
+    assert captured["dirs"] == (str(artifact.resolve()),)
+
+
+@pytest.mark.parametrize("bad_dir", ["unrelated", "symlink", "unregistered", "subdir"])
+def test_helper_refuses_unowned_artifact_grants(monkeypatch, tmp_path, bad_dir):
+    root = tmp_path / "Code"
+    worktree = tmp_path / "jobs" / "run1" / "cq-run1"
+    _repo_with_linked_worktree(root / "repo", worktree)
+    artifact = worktree.parent / "artifact"
+    artifact.mkdir()
+    extra = artifact
+    cwd = worktree
+    if bad_dir == "unrelated":
+        extra = tmp_path / "unrelated"
+        extra.mkdir()
+    elif bad_dir == "symlink":
+        artifact.rmdir()
+        target = tmp_path / "private-files"
+        target.mkdir()
+        artifact.symlink_to(target, target_is_directory=True)
+    elif bad_dir == "unregistered":
+        cwd = tmp_path / "Code" / "cq-fake"
+        cwd.mkdir()
+        extra = cwd.parent / "artifact"
+        extra.mkdir()
+        roots = (cwd,)
+    else:
+        cwd = worktree / "cq-run1"
+        cwd.mkdir()
+        extra = worktree / "artifact"
+        extra.mkdir()
+    called = []
+
+    async def run_gemini(self, prompt, cwd):
+        called.append(cwd)
+        return AgentResult(agent="gemini", output="must not run")
+
+    monkeypatch.setattr(sh.GeminiCliAgent, "run", run_gemini)
+    result = asyncio.run(
+        sh._run_request(
+            {
+                "seat": "gemini",
+                "cwd": str(cwd),
+                "prompt": "read",
+                "extra_read_dirs": [str(extra)],
+            },
+            allowed_roots=roots if bad_dir == "unregistered" else (root.resolve(),),
+        )
+    )
+    assert result.returncode != 0
+    assert "extra read" in result.error
+    assert called == []
