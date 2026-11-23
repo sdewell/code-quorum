@@ -629,34 +629,39 @@ def test_q_review_padded_all_target_runs_council(monkeypatch) -> None:
 from quorum.agents import gemini_cli as gc  # noqa: E402
 
 
-def test_setup_agy_writes_read_only_config(monkeypatch, tmp_path: Path) -> None:
-    target = tmp_path / "antigravity-cli" / "settings.json"
-    real_default = gc.AGY_SETTINGS_PATH
-    monkeypatch.setattr(gc, "AGY_SETTINGS_PATH", target)
+def test_setup_agy_verifies_private_home_without_writing_global_settings(
+    monkeypatch, tmp_path: Path
+) -> None:
+    gemini_dir = tmp_path / "real-gemini"
+    monkeypatch.setattr(gc, "AGY_GEMINI_DIR", gemini_dir)
+    monkeypatch.setattr(
+        gc,
+        "LOGIN_KEYCHAIN",
+        tmp_path / "home" / "Library" / "Keychains" / "login.keychain-db",
+    )
     monkeypatch.setattr(gc, "_agy_version", lambda *a, **k: None)  # hermetic
     result = runner.invoke(app, ["setup-agy"])
     assert result.exit_code == 0, result.output
-    assert target.exists()
-    assert gc.verify_read_only_config(target) is None
-    # The redirect is the guarantee the real home config is never touched.
-    assert target != real_default
+    assert not (gemini_dir / "antigravity-cli" / "settings.json").exists()
+    assert "isolated HOME" in result.output
 
 
-def test_setup_agy_refuses_malformed_existing(monkeypatch, tmp_path: Path) -> None:
-    target = tmp_path / "settings.json"
-    target.write_text("{ broken", encoding="utf-8")
-    monkeypatch.setattr(gc, "AGY_SETTINGS_PATH", target)
-    monkeypatch.setattr(gc, "_agy_version", lambda *a, **k: None)  # hermetic
+def test_setup_agy_reports_staging_failure(monkeypatch) -> None:
+    monkeypatch.setattr(cli_mod, "check_private_agy_home", lambda: "staging failed")
     result = runner.invoke(app, ["setup-agy"])
     assert result.exit_code != 0
-    assert target.read_text(encoding="utf-8") == "{ broken"  # not clobbered
+    assert "staging failed" in result.output
 
 
 def test_setup_agy_warns_on_seat_version_drift(monkeypatch, tmp_path: Path) -> None:
     # After setup, surface that the installed agy differs from the version the
     # seat was live-verified against -- the place a user lands post-upgrade.
-    target = tmp_path / "settings.json"
-    monkeypatch.setattr(gc, "AGY_SETTINGS_PATH", target)
+    monkeypatch.setattr(gc, "AGY_GEMINI_DIR", tmp_path / "real-gemini")
+    monkeypatch.setattr(
+        gc,
+        "LOGIN_KEYCHAIN",
+        tmp_path / "home" / "Library" / "Keychains" / "login.keychain-db",
+    )
     monkeypatch.setattr(gc, "_agy_version", lambda *a, **k: "99.0.0")
     result = runner.invoke(app, ["setup-agy"])
     assert result.exit_code == 0, result.output

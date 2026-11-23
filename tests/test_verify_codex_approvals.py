@@ -222,7 +222,9 @@ def test_release_runbook_separates_local_refresh_and_github_verification() -> No
     assert "approve the six `quorum_codex` tools" in flat
     assert "one workflow cannot prompt for all six approvals" in flat
     assert "configure every entry shown in `SECURITY.md`" in flat
-    assert "Run this required release test separately" in github
+    assert "This section is release step 9." in github
+    assert "never deferred or skipped" in " ".join(github.split())
+    assert "scripts/verify_release_install.py" in releasing
     assert 'codex plugin marketplace add "$marketplace_root"' in github
     assert "validate_plugin.py \\\n" not in releasing
     assert "claude plugin validate /path/to/export-dry-run-clone --json" in local

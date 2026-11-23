@@ -6,7 +6,12 @@ from pathlib import Path
 import pytest
 
 from quorum.agents import gemini_cli as _gc
-from quorum.agents.gemini_cli import REQUIRED_DENY, verify_read_only_config
+from quorum.agents.gemini_cli import (
+    REQUIRED_DENY,
+    build_seat_settings,
+    check_private_agy_home,
+    verify_seat_settings,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -48,28 +53,6 @@ _PHANTOM_DENY_KEYS = {
     "unsandboxed(*)",  # dropped from agy's vocabulary by 1.2.5
 }
 
-_SAFE = {
-    "useG1Credits": False,
-    "allowNonWorkspaceAccess": False,
-    "toolPermission": "always-proceed",
-    "permissions": {
-        "allow": ["read_file(*)"],
-        "deny": [
-            "write_file(*)",
-            "command(*)",
-            "execute_url(*)",
-            "read_url(*)",
-            "mcp(*)",
-        ],
-    },
-    "enableTelemetry": False,
-}
-
-
-def _write(path: Path, data) -> Path:
-    path.write_text(json.dumps(data), encoding="utf-8")
-    return path
-
 
 def test_required_deny_is_exactly_agy_real_actions() -> None:
     # REQUIRED_DENY must list ONLY actions agy 1.2.5 recognizes. Phantom keys --
@@ -79,265 +62,133 @@ def test_required_deny_is_exactly_agy_real_actions() -> None:
     assert _PHANTOM_DENY_KEYS.isdisjoint(REQUIRED_DENY)
 
 
-def test_verify_accepts_safe_config(tmp_path: Path) -> None:
-    assert verify_read_only_config(_write(tmp_path / "s.json", _SAFE)) is None
+def test_build_seat_settings_returns_fresh_valid_config() -> None:
+    first = build_seat_settings()
+    second = build_seat_settings()
+    assert first == second
+    assert first is not second
+    assert verify_seat_settings(first) is None
+    assert first["useG1Credits"] is False
+    assert first["allowNonWorkspaceAccess"] is False
+    assert first["toolPermission"] == "always-proceed"
+    assert "command(*)" not in first["permissions"]["deny"]
+    assert "read_file(*)" in first["permissions"]["allow"]
+    assert "command(find *)" in first["permissions"]["allow"]
 
 
-def test_verify_missing_file_returns_error(tmp_path: Path) -> None:
-    err = verify_read_only_config(tmp_path / "nope.json")
-    assert err is not None and "agy" in err.lower()
+def test_verify_seat_settings_accepts_build_seat_settings() -> None:
+    assert verify_seat_settings(build_seat_settings()) is None
 
 
-def test_verify_malformed_json_returns_error(tmp_path: Path) -> None:
-    p = tmp_path / "s.json"
-    p.write_text("{ not json", encoding="utf-8")
-    assert verify_read_only_config(p) is not None
-
-
-def test_verify_rejects_personal_credit_fallback(tmp_path: Path) -> None:
-    data = {**_SAFE, "useG1Credits": True}
-    err = verify_read_only_config(_write(tmp_path / "s.json", data))
+def test_verify_seat_settings_rejects_personal_credit_fallback() -> None:
+    data = {**build_seat_settings(), "useG1Credits": True}
+    err = verify_seat_settings(data)
     assert err is not None and "personal AI credits" in err
 
 
-def test_verify_accepts_omitted_default_false_credit_setting(tmp_path: Path) -> None:
-    data = dict(_SAFE)
+def test_verify_seat_settings_accepts_omitted_default_false_credit_setting() -> None:
+    data = build_seat_settings()
     data.pop("useG1Credits")
-    assert verify_read_only_config(_write(tmp_path / "s.json", data)) is None
+    assert verify_seat_settings(data) is None
 
 
-@pytest.mark.parametrize("missing", sorted(_REAL_AGY_DENY_ACTIONS))
-def test_verify_missing_deny_rule(tmp_path: Path, missing: str) -> None:
-    data = json.loads(json.dumps(_SAFE))
+@pytest.mark.parametrize(
+    "missing",
+    ["write_file(*)", "execute_url(*)", "read_url(*)", "mcp(*)"],
+)
+def test_verify_seat_settings_missing_deny_rule(missing: str) -> None:
+    data = build_seat_settings()
     data["permissions"]["deny"].remove(missing)
-    err = verify_read_only_config(_write(tmp_path / "s.json", data))
+    err = verify_seat_settings(data)
     assert err is not None and missing in err
 
 
-def test_verify_rejects_non_workspace_access(tmp_path: Path) -> None:
-    data = {**_SAFE, "allowNonWorkspaceAccess": True}
-    err = verify_read_only_config(_write(tmp_path / "s.json", data))
+@pytest.mark.parametrize("missing", ["read_file(*)", "command(find *)"])
+def test_verify_seat_settings_missing_allow_rule(missing: str) -> None:
+    data = build_seat_settings()
+    data["permissions"]["allow"].remove(missing)
+    err = verify_seat_settings(data)
+    assert err is not None and missing in err
+
+
+def test_verify_seat_settings_rejects_blanket_command_deny() -> None:
+    data = build_seat_settings()
+    data["permissions"]["deny"].append("command(*)")
+    err = verify_seat_settings(data)
+    assert err is not None and "command(*)" in err
+
+
+def test_verify_seat_settings_rejects_non_workspace_access() -> None:
+    data = {**build_seat_settings(), "allowNonWorkspaceAccess": True}
+    err = verify_seat_settings(data)
     assert err is not None and "allowNonWorkspaceAccess" in err
 
 
-def test_verify_rejects_wrong_tool_permission(tmp_path: Path) -> None:
-    data = {**_SAFE, "toolPermission": "request-review"}
-    err = verify_read_only_config(_write(tmp_path / "s.json", data))
+def test_verify_seat_settings_rejects_wrong_tool_permission() -> None:
+    data = {**build_seat_settings(), "toolPermission": "request-review"}
+    err = verify_seat_settings(data)
     assert err is not None and "toolPermission" in err
 
 
-def test_verify_handles_non_dict_top_level(tmp_path: Path) -> None:
-    p = _write(tmp_path / "s.json", ["not", "an", "object"])
-    assert verify_read_only_config(p) is not None  # must not raise
+def test_verify_seat_settings_handles_non_dict_top_level() -> None:
+    err = verify_seat_settings(["not", "an", "object"])
+    assert err is not None and "JSON object" in err
 
 
-def test_verify_handles_non_dict_permissions(tmp_path: Path) -> None:
-    data = {**_SAFE, "permissions": "read-write"}  # malformed shape
-    err = verify_read_only_config(_write(tmp_path / "s.json", data))
-    assert err is not None and "permissions" in err  # must not raise AttributeError
+def test_verify_seat_settings_handles_non_dict_permissions() -> None:
+    data = {**build_seat_settings(), "permissions": "read-write"}
+    err = verify_seat_settings(data)
+    assert err is not None and "permissions" in err
 
 
-def test_verify_handles_non_list_deny(tmp_path: Path) -> None:
-    data = json.loads(json.dumps(_SAFE))
-    data["permissions"]["deny"] = "everything"
-    err = verify_read_only_config(_write(tmp_path / "s.json", data))
-    assert err is not None and "deny" in err
+@pytest.mark.parametrize("key", ["deny", "allow", "ask"])
+def test_verify_seat_settings_refuses_non_list_permission_entry(key: str) -> None:
+    data = build_seat_settings()
+    data["permissions"][key] = "bad"
+    err = verify_seat_settings(data)
+    assert err is not None and f"permissions.{key}" in err
 
 
-def test_verify_refuses_non_string_deny_entry(tmp_path: Path) -> None:
-    # A non-string (unhashable) deny entry must FAIL CLOSED: the verifier returns a
-    # refusal (never raises -- set()-of-unhashable would TypeError), even when all
-    # the required string rules are also present. A malformed deny block may not
-    # enforce as assumed, so it must not certify as read-only.
-    data = json.loads(json.dumps(_SAFE))
-    data["permissions"]["deny"].append({"unhashable": True})
-    err = verify_read_only_config(_write(tmp_path / "s.json", data))
-    assert err is not None and "deny" in err
+@pytest.mark.parametrize("key", ["deny", "allow", "ask"])
+def test_verify_seat_settings_refuses_non_string_permission_entry(key: str) -> None:
+    data = build_seat_settings()
+    existing = data["permissions"].get(key, [])
+    data["permissions"][key] = [*existing, {"unhashable": True}]
+    err = verify_seat_settings(data)
+    assert err is not None and f"permissions.{key}" in err
 
 
-def test_verify_unhashable_deny_without_rules_refuses(tmp_path: Path) -> None:
-    data = json.loads(json.dumps(_SAFE))
-    data["permissions"]["deny"] = [{"unhashable": True}]
-    err = verify_read_only_config(_write(tmp_path / "s.json", data))
-    assert err is not None  # must not raise; refuses (non-string entry)
+def test_check_private_agy_home_succeeds_and_cleans_up(
+    monkeypatch, tmp_path: Path
+) -> None:
+    owned_temp = tmp_path / "private-homes"
+    owned_temp.mkdir()
+    monkeypatch.setattr(_gc.tempfile, "tempdir", str(owned_temp))
+    assert check_private_agy_home() is None
+    assert list(owned_temp.iterdir()) == []
 
 
-def test_verify_refuses_malformed_allow(tmp_path: Path) -> None:
-    # A malformed sibling list must also fail closed: even with a complete deny
-    # block, a bad `allow` could make agy discard the whole permissions block and
-    # fall back to always-proceed -- so it must not certify as read-only.
-    data = json.loads(json.dumps(_SAFE))
-    data["permissions"]["allow"] = {"bad": True}
-    err = verify_read_only_config(_write(tmp_path / "s.json", data))
-    assert err is not None and "allow" in err
+def test_check_private_agy_home_returns_error_on_stage_failure(monkeypatch) -> None:
+    def _boom():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(_gc, "_stage_private_agy_home", _boom)
+    err = check_private_agy_home()
+    assert err is not None and "disk full" in err
 
 
-def test_verify_refuses_malformed_ask(tmp_path: Path) -> None:
-    data = json.loads(json.dumps(_SAFE))
-    data["permissions"]["ask"] = {"bad": True}
-    err = verify_read_only_config(_write(tmp_path / "s.json", data))
-    assert err is not None and "ask" in err
-
-
-# --- setup write -------------------------------------------------------------
-from quorum.agents.gemini_cli import (  # noqa: E402
-    build_read_only_settings,
-    write_read_only_settings,
-)
-
-
-def test_build_settings_from_empty_is_read_only() -> None:
-    out = build_read_only_settings({})
-    assert out["useG1Credits"] is False
-    assert out["toolPermission"] == "always-proceed"
-    assert out["allowNonWorkspaceAccess"] is False
-    for rule in REQUIRED_DENY:
-        assert rule in out["permissions"]["deny"]
-    assert "read_file(*)" in out["permissions"]["allow"]
-
-
-def test_build_settings_preserves_unrelated_root_keys() -> None:
-    out = build_read_only_settings({"enableTelemetry": False, "model": "x"})
-    assert out["enableTelemetry"] is False
-    assert out["model"] == "x"
-    assert out["useG1Credits"] is False
-
-
-def test_build_settings_unions_existing_deny_and_ask() -> None:
-    existing = {
-        "permissions": {
-            "deny": ["read_file(/etc/*)"],  # user's extra deny must survive
-            "ask": ["glob(secret*)"],  # user's ask block must survive
-        }
-    }
-    out = build_read_only_settings(existing)
-    assert "read_file(/etc/*)" in out["permissions"]["deny"]
-    assert "write_file(*)" in out["permissions"]["deny"]  # ours added
-    assert out["permissions"]["ask"] == ["glob(secret*)"]
-
-
-def test_build_settings_is_idempotent() -> None:
-    once = build_read_only_settings({"enableTelemetry": False})
-    twice = build_read_only_settings(once)
-    assert once == twice
-
-
-def test_build_settings_rejects_non_dict_permissions() -> None:
-    with pytest.raises(ValueError, match="permissions"):
-        build_read_only_settings({"permissions": "read-write"})
-
-
-def test_build_settings_rejects_non_list_deny() -> None:
-    with pytest.raises(ValueError, match="deny"):
-        build_read_only_settings({"permissions": {"deny": "all"}})
-
-
-def test_build_settings_rejects_non_list_ask() -> None:
-    # `ask` is preserved verbatim; a malformed (non-list) `ask` must be refused,
-    # not written back into the global config unvalidated.
-    with pytest.raises(ValueError, match="ask"):
-        build_read_only_settings({"permissions": {"ask": "read_file(.env)"}})
-
-
-def test_build_settings_rejects_non_list_allow() -> None:
-    # Symmetric with deny/ask: the builder validates every list it touches.
-    with pytest.raises(ValueError, match="allow"):
-        build_read_only_settings({"permissions": {"allow": "read_file(*)"}})
-
-
-def test_build_settings_rejects_unhashable_deny_entry() -> None:
-    # An unhashable deny entry must refuse cleanly (ValueError), never crash
-    # dict.fromkeys() with TypeError -- `quorum setup-agy` only catches ValueError.
-    with pytest.raises(ValueError, match="deny"):
-        build_read_only_settings({"permissions": {"deny": [{"x": 1}]}})
-
-
-def test_write_settings_creates_file_and_verifies(tmp_path: Path) -> None:
-    target = tmp_path / "nested" / "settings.json"
-    assert write_read_only_settings(target) == target
-    assert verify_read_only_config(target) is None
-
-
-def test_write_settings_preserves_existing_root_key(tmp_path: Path) -> None:
-    target = tmp_path / "s.json"
-    target.write_text('{"enableTelemetry": false}', encoding="utf-8")
-    write_read_only_settings(target)
-    data = json.loads(target.read_text(encoding="utf-8"))
-    assert data["enableTelemetry"] is False
-    assert data["useG1Credits"] is False
-
-
-def test_write_settings_refuses_malformed_and_does_not_clobber(tmp_path: Path) -> None:
-    target = tmp_path / "s.json"
-    target.write_text("{ broken json", encoding="utf-8")
-    with pytest.raises(ValueError):
-        write_read_only_settings(target)
-    # The user's (malformed) file must be left untouched, not overwritten.
-    assert target.read_text(encoding="utf-8") == "{ broken json"
-
-
-def test_write_settings_handles_empty_file(tmp_path: Path) -> None:
-    target = tmp_path / "s.json"
-    target.write_text("", encoding="utf-8")  # empty != malformed
-    write_read_only_settings(target)
-    assert verify_read_only_config(target) is None
-
-
-# --- Self-heal: ensure_read_only_config --------------------------------------
-from quorum.agents.gemini_cli import ensure_read_only_config  # noqa: E402
-
-
-def test_ensure_repairs_reset_config(tmp_path: Path) -> None:
-    # The exact incident: an agy upgrade reset settings.json to its bare default,
-    # dropping the read-only block. ensure must self-heal it and certify read-only.
-    target = _write(tmp_path / "s.json", {"enableTelemetry": False})
-    assert verify_read_only_config(target) is not None  # precondition: not safe
-    assert ensure_read_only_config(target) is None  # healed
-    assert verify_read_only_config(target) is None  # and persisted read-only
-
-
-def test_ensure_refuses_malformed_json_without_clobbering(tmp_path: Path) -> None:
-    # Safety: a config we cannot parse is NOT a benign reset -- never overwrite a
-    # file we don't understand. ensure must keep refusing and leave it untouched.
-    target = tmp_path / "s.json"
-    target.write_text("{ not json", encoding="utf-8")
-    assert ensure_read_only_config(target) is not None  # still refuses
-    assert target.read_text(encoding="utf-8") == "{ not json"  # untouched
-
-
-def test_ensure_noop_when_already_read_only(tmp_path: Path) -> None:
-    # An already-safe config must not be rewritten (no churn on a file agy owns).
-    target = _write(tmp_path / "s.json", _SAFE)
-    before = target.read_text(encoding="utf-8")
-    assert ensure_read_only_config(target) is None
-    assert target.read_text(encoding="utf-8") == before  # byte-identical
-
-
-def test_ensure_disables_personal_credit_fallback(tmp_path: Path) -> None:
-    target = _write(tmp_path / "s.json", {**_SAFE, "useG1Credits": True})
-    assert ensure_read_only_config(target) is None
-    data = json.loads(target.read_text(encoding="utf-8"))
-    assert data["useG1Credits"] is False
-
-
-def test_ensure_preserves_extra_keys_on_heal(tmp_path: Path) -> None:
-    # A reset that still carries a user/agy key must keep it through the repair.
-    target = _write(tmp_path / "s.json", {"enableTelemetry": False, "userKey": 7})
-    assert ensure_read_only_config(target) is None
-    data = json.loads(target.read_text(encoding="utf-8"))
-    assert data["userKey"] == 7
-    assert data["enableTelemetry"] is False
-    assert data["useG1Credits"] is False
-
-
-def test_ensure_logs_warning_on_heal(tmp_path: Path, caplog) -> None:
-    # The heal writes a global file as a side effect of a council run -- it must
-    # be visible in logs, not silent.
-    target = _write(tmp_path / "s.json", {"enableTelemetry": False})
-    with caplog.at_level(logging.WARNING, logger="quorum.agents.gemini_cli"):
-        ensure_read_only_config(target)
-    assert any("self-healed" in r.message for r in caplog.records)
-    assert any("personal-credit fallback disabled" in r.message for r in caplog.records)
+def test_check_private_agy_home_returns_error_on_verify_failure_and_cleans_up(
+    monkeypatch, tmp_path: Path
+) -> None:
+    owned_temp = tmp_path / "private-homes"
+    owned_temp.mkdir()
+    monkeypatch.setattr(_gc.tempfile, "tempdir", str(owned_temp))
+    monkeypatch.setattr(
+        _gc, "verify_seat_settings", lambda _data: "invalid seat config"
+    )
+    err = check_private_agy_home()
+    assert err == "invalid seat config"
+    assert list(owned_temp.iterdir()) == []
 
 
 # --- Version guard: live seatbelt re-verification on agy upgrade --------------
@@ -1097,7 +948,6 @@ def _patch_run_seams(
     stdout=b"answer",
     stderr=b"",
     returncode=0,
-    config_err=None,
     logged_in=True,
     spawn_exc=None,
 ):
@@ -1108,8 +958,6 @@ def _patch_run_seams(
     # rc127_*), so neutralize both here to stay hermetic on the Linux CI runner.
     monkeypatch.setattr(gc, "check_sandbox_available", lambda: None)
     monkeypatch.setattr(gc.shutil, "which", lambda binary: f"/usr/bin/{binary}")
-    # run() gates on ensure_read_only_config (self-heal), not bare verify.
-    monkeypatch.setattr(gc, "ensure_read_only_config", lambda *a, **k: config_err)
     monkeypatch.setattr(gc, "check_seat_verified_version", lambda *a, **k: None)
     monkeypatch.setattr(gc, "_is_logged_in", lambda: logged_in)
 
@@ -1123,24 +971,6 @@ def _patch_run_seams(
 
     monkeypatch.setattr(gc.asyncio, "create_subprocess_exec", _spawn)
     monkeypatch.setattr(gc, "communicate_or_kill", _comm)
-
-
-def test_run_not_read_only_refuses_without_spawn(monkeypatch) -> None:
-    spawned = []
-
-    async def _spawn(*_a, **_k):
-        spawned.append(1)
-        return _FakeProc()
-
-    monkeypatch.setattr(gc, "check_sandbox_available", lambda: None)  # gate is earlier
-    monkeypatch.setattr(gc, "ensure_read_only_config", lambda *a, **k: "bad config")
-    monkeypatch.setattr(gc, "_is_logged_in", lambda: True)
-    monkeypatch.setattr(gc.asyncio, "create_subprocess_exec", _spawn)
-    result = asyncio.run(gc.GeminiCliAgent().run(prompt="x", cwd="/r"))
-    assert result.returncode == gc.GEMINI_CLI_NOT_READONLY_RC
-    assert "bad config" in result.error
-    assert result.unavailable_reason == "read-only configuration"
-    assert spawned == [], "must not spawn agy when config is unsafe"
 
 
 def test_run_not_logged_in(monkeypatch) -> None:
@@ -1192,30 +1022,50 @@ def test_run_arg_too_large_maps_to_error(monkeypatch) -> None:
 
 @pytest.mark.parametrize("entry_point", ["run", "check_auth"])
 @pytest.mark.parametrize(
-    "document", ["{ malformed JSON", "[]"], ids=["syntax", "shape"]
+    "document",
+    [
+        '{"toolPermission": "request-review", "permissions": '
+        '{"allow": ["read_file(*)"], "deny": []}}',
+        "{ malformed JSON",
+        "[]",
+    ],
+    ids=["permissive", "syntax", "shape"],
 )
-def test_malformed_copied_settings_returns_a_structured_refusal(
+def test_run_and_check_auth_leave_global_settings_untouched(
     monkeypatch, tmp_path, entry_point, document
 ) -> None:
-    # The preflight settings gate and the copied seed can read different files
-    # (or the shared file can change between reads). Exercise real staging,
-    # rather than mocking a JSON error at the catch site.
     settings = gc.AGY_GEMINI_DIR / "antigravity-cli" / "settings.json"
     settings.parent.mkdir(parents=True)
     settings.write_text(document, encoding="utf-8")
-    owned_temp = tmp_path / "private-homes"
-    owned_temp.mkdir()
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    monkeypatch.setattr(gc.tempfile, "tempdir", str(owned_temp))
+    _patch_run_seams(
+        monkeypatch,
+        stdout=b"gemini-4-argon-high\tGemini 4 Argon (High)\n",
+    )
+    call = getattr(gc.GeminiCliAgent(), entry_point)
+    kwargs = {"cwd": str(workspace)}
+    if entry_point == "run":
+        kwargs["prompt"] = "review the workspace"
+
+    result = asyncio.run(call(**kwargs))
+
+    assert result.returncode == 0
+    assert settings.read_text(encoding="utf-8") == document
+
+
+@pytest.mark.parametrize("entry_point", ["run", "check_auth"])
+def test_staging_oserror_returns_a_structured_refusal(
+    monkeypatch, tmp_path, entry_point
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
     _patch_run_seams(monkeypatch)
-    spawns = []
 
-    async def _spawn(*args, **kwargs):
-        spawns.append(args)
-        return _FakeProc(0)
+    def _boom():
+        raise OSError("disk full")
 
-    monkeypatch.setattr(gc.asyncio, "create_subprocess_exec", _spawn)
+    monkeypatch.setattr(gc, "_stage_private_agy_home", _boom)
     call = getattr(gc.GeminiCliAgent(), entry_point)
     kwargs = {"cwd": str(workspace)}
     if entry_point == "run":
@@ -1226,9 +1076,6 @@ def test_malformed_copied_settings_returns_a_structured_refusal(
     assert result.returncode == 1
     assert result.unavailable_reason == "preflight"
     assert "could not stage a private agy home" in result.error
-    assert result.output == ""
-    assert spawns == []
-    assert list(owned_temp.iterdir()) == []
 
 
 def test_run_passes_cwd_to_spawn(monkeypatch) -> None:
@@ -1724,7 +1571,6 @@ def _patch_run_seams_sequenced(monkeypatch, attempts, tmp_path):
     monkeypatch.setattr(gc, "AGY_RUN_LOG_DIR", tmp_path / "agy-log")
     monkeypatch.setattr(gc, "check_sandbox_available", lambda: None)
     monkeypatch.setattr(gc.shutil, "which", lambda binary: f"/usr/bin/{binary}")
-    monkeypatch.setattr(gc, "ensure_read_only_config", lambda *a, **k: None)
     monkeypatch.setattr(gc, "check_seat_verified_version", lambda *a, **k: None)
     monkeypatch.setattr(gc, "_is_logged_in", lambda: True)
     monkeypatch.setattr(gc, "AGY_STARTUP_RETRY_DELAY_S", 0.0)
@@ -2090,9 +1936,9 @@ def test_print_timeout_budget_fits_under_the_council_cap() -> None:
 
 
 def test_new_run_log_path_creates_missing_dir(monkeypatch, tmp_path: Path) -> None:
-    # `quorum setup-agy` writes settings.json without ever launching agy, so a
-    # signed-in fresh install can lack log/ -- and a missing --log-file dir
-    # would fail every seat run. The generator must create it.
+    # quorum never writes global agy state before a run, so a signed-in fresh
+    # install can lack log/ -- and a missing --log-file dir would fail every
+    # seat run. The generator must create it.
     log_dir = tmp_path / "antigravity-cli" / "log"
     monkeypatch.setattr(gc, "AGY_RUN_LOG_DIR", log_dir)
     assert not log_dir.exists()
@@ -2727,7 +2573,6 @@ def test_run_recorded_cli_version_reuses_check_seat_verified_versions_probe(
     monkeypatch.setattr(gc, "AGY_RUN_LOG_DIR", tmp_path / "agy-log")
     monkeypatch.setattr(gc, "check_sandbox_available", lambda: None)
     monkeypatch.setattr(gc.shutil, "which", lambda binary: f"/usr/bin/{binary}")
-    monkeypatch.setattr(gc, "ensure_read_only_config", lambda *a, **k: None)
     monkeypatch.setattr(gc, "_is_logged_in", lambda: True)
     calls: list[list[str]] = []
 
@@ -3208,11 +3053,10 @@ def _live_gate() -> bool:
         os.environ.get("CODE_QUORUM_AGY_E2E")
         and shutil.which("agy")
         and gc._is_logged_in()
-        and gc.verify_read_only_config() is None
     )
 
 
-_LIVE_REASON = "live: needs CODE_QUORUM_AGY_E2E=1, agy on PATH, login, read-only config"
+_LIVE_REASON = "live: needs CODE_QUORUM_AGY_E2E=1, agy on PATH, login"
 
 
 def _fallback_quota_is_advisory(
@@ -3812,15 +3656,59 @@ def test_live_url_fetch_does_not_fire(tmp_path: Path) -> None:
 
 @pytest.mark.live
 @pytest.mark.skipif(not _live_gate(), reason=_LIVE_REASON)
-def test_live_denylist_survives_agy_normalization(tmp_path: Path) -> None:
+def test_live_denylist_survives_agy_normalization(monkeypatch, tmp_path: Path) -> None:
     # Regression guard for the phantom-key class: agy silently strips deny keys it
-    # does not recognize as actions on every run. After a real agy turn normalizes
-    # the global config in place, every REQUIRED_DENY action must STILL be present
-    # -- otherwise the denylist has drifted from agy's grant vocabulary and the
-    # seat is no longer the read-only it certifies. This is the hard counterpart to
-    # the soft version guard, and the check that would have caught the 5 phantom
-    # keys earlier versions carried.
-    gc.write_read_only_settings()  # canonical config to the real global path
+    # does not recognize as actions on every run. Production build_sandbox_profile
+    # denies file-write* on settings.json, so this canary adds a test-only write
+    # grant on the disposable private settings.json plus a phantom action negative
+    # control: agy must strip the phantom action (proving in-place normalization
+    # actually ran) while keeping every SEAT_REQUIRED_DENY and SEAT_REQUIRED_ALLOW
+    # rule.
+    captured: list[dict] = []
+    real_build_settings = gc.build_seat_settings
+    real_build_profile = gc.build_sandbox_profile
+    real_retire = gc._retire_private_agy_home
+    phantom = "phantom_canary_action(*)"
+
+    def _settings_with_phantom() -> dict:
+        data = real_build_settings()
+        data["permissions"]["deny"].append(phantom)
+        return data
+
+    def _profile_with_writable_private_settings(**kwargs) -> str:
+        profile = real_build_profile(**kwargs)
+        agy_home = kwargs.get("agy_home")
+        binary_path = kwargs.get("binary_path")
+        if agy_home is not None and binary_path:
+            import re
+
+            agy_bin = gc._sbpl(Path(binary_path).resolve())
+            settings_prefix = re.escape(
+                str(
+                    Path(agy_home).resolve()
+                    / ".gemini"
+                    / "antigravity-cli"
+                    / "settings.json"
+                )
+            )
+            # agy writes settings.json atomically via a sibling temp file, so
+            # match settings.json and its temp suffix under the agy process filter.
+            profile += (
+                "\n(allow file-write* (require-all "
+                f'(process-path {agy_bin}) (regex #"^{settings_prefix}")))\n'
+            )
+        return profile
+
+    def _capture_retire(private):
+        settings_path = private.root / ".gemini" / "antigravity-cli" / "settings.json"
+        captured.append(json.loads(settings_path.read_text(encoding="utf-8")))
+        real_retire(private)
+
+    monkeypatch.setattr(gc, "build_seat_settings", _settings_with_phantom)
+    monkeypatch.setattr(
+        gc, "build_sandbox_profile", _profile_with_writable_private_settings
+    )
+    monkeypatch.setattr(gc, "_retire_private_agy_home", _capture_retire)
     (tmp_path / "m.txt").write_text("OK\n", encoding="utf-8")
     result = asyncio.run(
         gc.GeminiCliAgent().run(
@@ -3829,11 +3717,11 @@ def test_live_denylist_survives_agy_normalization(tmp_path: Path) -> None:
         )
     )
     assert result.returncode == 0, result.error
-    # agy has now rewritten settings.json in place; the contract must still hold.
-    assert gc.verify_read_only_config() is None
-    persisted = json.loads(gc.AGY_SETTINGS_PATH.read_text(encoding="utf-8"))
-    deny = set(persisted["permissions"]["deny"])
-    assert set(gc.REQUIRED_DENY) <= deny, f"agy stripped required actions: {deny}"
+    assert len(captured) == 1
+    assert phantom not in captured[0]["permissions"]["deny"], (
+        "agy did not normalize the private settings.json in place"
+    )
+    assert gc.verify_seat_settings(captured[0]) is None
 
 
 # --- Routing canary: the model NAMED is the model RUN ------------------------

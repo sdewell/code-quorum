@@ -30,7 +30,7 @@ def test_claude_host_checks_direct_seatbelt_without_helper(monkeypatch) -> None:
         "helper_compatibility_error",
         lambda: calls.append("helper") or None,
     )
-    monkeypatch.setattr(doctor, "verify_read_only_config", lambda: None)
+    monkeypatch.setattr(doctor, "check_private_agy_home", lambda: None)
 
     results = doctor.run_doctor("claude")
 
@@ -64,7 +64,7 @@ def test_codex_host_checks_subscription_and_helper_without_nested_seatbelt(
         "helper_compatibility_error",
         lambda: calls.append("helper") or None,
     )
-    monkeypatch.setattr(doctor, "verify_read_only_config", lambda: None)
+    monkeypatch.setattr(doctor, "check_private_agy_home", lambda: None)
 
     results = doctor.run_doctor("codex")
 
@@ -91,9 +91,7 @@ def test_both_reports_each_failed_boundary(monkeypatch) -> None:
         "helper_compatibility_error",
         lambda: "shared seat helper protocol version is incompatible",
     )
-    monkeypatch.setattr(
-        doctor, "verify_read_only_config", lambda: "agy settings unsafe"
-    )
+    monkeypatch.setattr(doctor, "check_private_agy_home", lambda: "agy settings unsafe")
 
     results = doctor.run_doctor("both")
 
@@ -106,7 +104,7 @@ def test_both_reports_each_failed_boundary(monkeypatch) -> None:
 
 def test_codex_host_reports_incompatible_helper_protocol(monkeypatch) -> None:
     _patch_binaries(monkeypatch)
-    monkeypatch.setattr(doctor, "verify_read_only_config", lambda: None)
+    monkeypatch.setattr(doctor, "check_private_agy_home", lambda: None)
     monkeypatch.setattr(doctor, "check_subscription_auth", lambda: None)
     monkeypatch.setattr(
         doctor,
@@ -130,7 +128,7 @@ def test_disabled_seat_skips_binary_check_and_reports_ok(monkeypatch) -> None:
     """A disabled seat must be reported as ok without probing for its binary.
     A user who disables Gemini must not get a doctor failure for missing agy."""
     monkeypatch.setattr(doctor.shutil, "which", lambda name: None)
-    monkeypatch.setattr(doctor, "verify_read_only_config", lambda: None)
+    monkeypatch.setattr(doctor, "check_private_agy_home", lambda: None)
     mc.record_choice("gemini", {"disabled": "true"})
 
     results = doctor.run_doctor("claude")
@@ -147,13 +145,13 @@ def test_disabled_seat_skips_binary_check_and_reports_ok(monkeypatch) -> None:
 def test_disabled_gemini_skips_agy_config_check(monkeypatch) -> None:
     """agy-config only validates the gemini seat's sandbox settings -- a
     disabled gemini seat must skip it (reported ok) WITHOUT even calling
-    verify_read_only_config, so a leftover bad agy config can't fail a seat
+    check_private_agy_home, so a staging problem can't fail a seat
     the user opted out of."""
     _patch_binaries(monkeypatch)
     calls: list[str] = []
     monkeypatch.setattr(
         doctor,
-        "verify_read_only_config",
+        "check_private_agy_home",
         lambda: calls.append("agy-config") or "agy settings unsafe",
     )
     mc.record_choice("gemini", {"disabled": "true"})
@@ -174,7 +172,7 @@ def test_disabled_claude_skips_subscription_check_on_codex_host(monkeypatch) -> 
         "check_subscription_auth",
         lambda: calls.append("auth") or "not logged in",
     )
-    monkeypatch.setattr(doctor, "verify_read_only_config", lambda: None)
+    monkeypatch.setattr(doctor, "check_private_agy_home", lambda: None)
     monkeypatch.setattr(doctor, "helper_compatibility_error", lambda: None)
     mc.record_choice("claude", {"disabled": "true"})
 
@@ -194,7 +192,7 @@ def test_seat_helper_still_runs_when_only_one_covered_seat_disabled(
     most likely to regress silently if the skip condition is ever loosened
     from "all covered seats disabled" to "any covered seat disabled"."""
     _patch_binaries(monkeypatch)
-    monkeypatch.setattr(doctor, "verify_read_only_config", lambda: None)
+    monkeypatch.setattr(doctor, "check_private_agy_home", lambda: None)
     monkeypatch.setattr(doctor, "check_subscription_auth", lambda: None)
     calls: list[str] = []
     monkeypatch.setattr(
@@ -211,7 +209,7 @@ def test_seat_helper_still_runs_when_only_one_covered_seat_disabled(
 
 def test_seat_helper_skipped_when_both_covered_seats_disabled(monkeypatch) -> None:
     _patch_binaries(monkeypatch)
-    monkeypatch.setattr(doctor, "verify_read_only_config", lambda: None)
+    monkeypatch.setattr(doctor, "check_private_agy_home", lambda: None)
     monkeypatch.setattr(doctor, "check_subscription_auth", lambda: None)
     calls: list[str] = []
     monkeypatch.setattr(
@@ -233,7 +231,7 @@ def test_malformed_models_toml_does_not_crash_run_doctor(monkeypatch) -> None:
     doctor report. A malformed file must produce one failing diagnostic while
     every other check runs and treats each seat as enabled."""
     _patch_binaries(monkeypatch)
-    monkeypatch.setattr(doctor, "verify_read_only_config", lambda: None)
+    monkeypatch.setattr(doctor, "check_private_agy_home", lambda: None)
     monkeypatch.setattr(doctor, "check_subscription_auth", lambda: None)
     monkeypatch.setattr(doctor, "check_sandbox_available", lambda: None)
     monkeypatch.setattr(doctor, "helper_compatibility_error", lambda: None)
@@ -267,7 +265,7 @@ def test_disabled_gemini_skips_seatbelt_check(monkeypatch) -> None:
     """Seatbelt is Gemini-owned, like agy-config. A disabled Gemini seat must
     skip it without calling check_sandbox_available."""
     _patch_binaries(monkeypatch)
-    monkeypatch.setattr(doctor, "verify_read_only_config", lambda: None)
+    monkeypatch.setattr(doctor, "check_private_agy_home", lambda: None)
     calls: list[str] = []
     monkeypatch.setattr(
         doctor,

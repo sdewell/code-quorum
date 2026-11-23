@@ -163,7 +163,10 @@ Claude in the dream council.
 - **Read-only is backend-specific, with one shared policy: fail closed when the
   boundary cannot start.** Codex uses its native read-only sandbox plus
   ephemeral/config isolation; Claude exposes only read tools; Gemini SDK has an
-  SDK allowlist; agy uses macOS Seatbelt because its own config failed on 1.1.2;
+  SDK allowlist; agy uses macOS Seatbelt plus a per-run private HOME with a
+  clean generated read-only `settings.json` (leaving the user's global
+  `~/.gemini/antigravity-cli/settings.json` untouched) because its own config
+  failed on 1.1.2;
   OpenCode uses an owner-only isolated HOME and read-only permissions. Its CLI
   session database persists there; failure captures are owner-only, omit prompt
   metadata, and retain a fixed newest-20 window. Prompt text and agy config are

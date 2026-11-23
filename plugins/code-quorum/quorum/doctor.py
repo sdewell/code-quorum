@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .agents.claude import check_subscription_auth
-from .agents.gemini_cli import check_sandbox_available, verify_read_only_config
+from .agents.gemini_cli import check_private_agy_home, check_sandbox_available
 from .agents.seat_helper import HELPER_PROTOCOL_VERSION, helper_compatibility_error
 from .model_config import ModelConfigError, load_config, seat_disabled
 
@@ -115,8 +115,8 @@ def run_doctor(host: str) -> list[Diagnostic]:
         _gated(
             "agy-config",
             ("gemini",),
-            verify_read_only_config,
-            "agy defence-in-depth settings are present",
+            check_private_agy_home,
+            "agy private home and defence-in-depth seat settings stage cleanly",
         )
     )
     if includes_claude_host:

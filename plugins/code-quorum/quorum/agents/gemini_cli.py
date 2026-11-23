@@ -22,7 +22,6 @@ from ..model_config import (
 from .base import (
     Agent,
     AgentResult,
-    _atomic_write_json,
     _ensure_private_dir,
     allowlisted_seat_subprocess_env,
     communicate_or_kill,
@@ -98,9 +97,8 @@ def canonical_model(model: str) -> str:
     return MODEL_ROUTING_ALIASES.get(model.lower(), model)
 
 
-# agy's config + credential locations (it stores data under ~/.gemini, reusing
-# the legacy Gemini CLI store; "antigravity-cli/settings.json" is the CLI config).
-AGY_SETTINGS_PATH = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+# agy's credential location (it stores data under ~/.gemini, reusing the
+# legacy Gemini CLI store).
 AGY_OAUTH_PATH = Path.home() / ".gemini" / "oauth_creds.json"
 # The real agy state tree a private per-run home is seeded from (tests point
 # this at tmp_path so they never read the real login token).
@@ -113,7 +111,7 @@ _AGY_TOKEN_NAME = "antigravity-oauth-token"
 # to a folder holding only these plus ~/.gemini/config). Everything else in
 # the shared tree -- conversations, brain, history.jsonl, summaries -- is other
 # runs' data and never enters a private home.
-_AGY_SEED_FILES = (_AGY_TOKEN_NAME, "settings.json", "installation_id")
+_AGY_SEED_FILES = (_AGY_TOKEN_NAME, "installation_id")
 
 # agy 1.5.3 makes list_dir, grep_search and find_by_name inert even in custom
 # agents. The unknown-file live canary failed: only exact-path reads remained.
@@ -176,7 +174,6 @@ def _agy_token_path() -> Path:
 # Return codes. Distinct so a silent empty/failed turn reads as failed, not OK.
 GEMINI_CLI_NO_BINARY_RC = 127
 GEMINI_CLI_NOT_LOGGED_IN_RC = 2
-GEMINI_CLI_NOT_READONLY_RC = 3
 GEMINI_CLI_TIMEOUT_RC = 124  # exceeded print-timeout + grace (GNU-timeout convention)
 GEMINI_CLI_NO_OUTPUT_RC = 125
 GEMINI_CLI_NO_SANDBOX_RC = 4  # cannot enforce read-only -> refuse (never run bare)
@@ -251,6 +248,25 @@ REQUIRED_DENY = (
     "read_url(*)",
     "mcp(*)",
 )
+SEAT_REQUIRED_ALLOW = (
+    *_READ_ONLY_ALLOW,
+    *(f"command({Path(command).name} *)" for command in AGY_READ_COMMANDS),
+)
+SEAT_REQUIRED_DENY = tuple(rule for rule in REQUIRED_DENY if rule != "command(*)")
+
+
+def build_seat_settings() -> dict:
+    """Return fresh isolated seat settings (never reading global settings.json)."""
+    return {
+        "useG1Credits": False,
+        "allowNonWorkspaceAccess": False,
+        "toolPermission": "always-proceed",
+        "permissions": {
+            "allow": list(SEAT_REQUIRED_ALLOW),
+            "deny": list(SEAT_REQUIRED_DENY),
+        },
+    }
+
 
 # The agy version the seat's read-only enforcement was last LIVE-VERIFIED
 # against. "Verified" means the gated live canaries passed on that installed agy:
@@ -305,7 +321,10 @@ REQUIRED_DENY = (
 # 1.5.3 verified 2026-11-08: all 18 live checks passed with the seat searching
 # through the confined run_command shell, including the four shell-refusal
 # canaries (write, unlisted executable, TCP, read outside cwd).
-SEAT_VERIFIED_AGY_VERSION = "1.5.9"
+# 1.5.14 verified 2026-11-22: all 18 live checks passed (324.98s) with the seat
+# generating a clean read-only settings.json per run in its private HOME and
+# leaving global ~/.gemini/antigravity-cli/settings.json untouched.
+SEAT_VERIFIED_AGY_VERSION = "1.5.14"
 
 
 def _sbpl(path: str | Path) -> str:
@@ -377,25 +396,12 @@ def _stage_private_agy_home() -> _PrivateAgyHome:
                 fh.write(data)
             if name == _AGY_TOKEN_NAME:
                 token_seed = data
-        # Only this disposable settings copy permits read commands. Keep the
-        # user's shared command(*) deny, used by standalone agy, intact.
-        settings = state / "settings.json"
-        try:
-            configured = json.loads(settings.read_text()) if settings.exists() else {}
-        except ValueError as exc:
-            raise ValueError(
-                f"agy settings at {source / 'antigravity-cli' / 'settings.json'} "
-                f"is not valid JSON: {exc}"
-            ) from exc
-        if not isinstance(configured, dict):
-            raise ValueError("copied agy settings must be a JSON object")
-        configured = build_read_only_settings(configured)
-        perms = configured["permissions"]
-        perms["deny"] = [rule for rule in perms["deny"] if rule != "command(*)"]
-        perms["allow"] += [
-            f"command({Path(command).name} *)" for command in AGY_READ_COMMANDS
-        ]
-        settings.write_text(json.dumps(configured), encoding="utf-8")
+        # Write the seat's isolated settings directly into the private home so
+        # the user's global ~/.gemini/antigravity-cli/settings.json is never
+        # read or modified.
+        (state / "settings.json").write_text(
+            json.dumps(build_seat_settings()), encoding="utf-8"
+        )
         if (source / "config").is_dir():
             shutil.copytree(
                 source / "config", root / ".gemini" / "config", symlinks=True
@@ -840,169 +846,96 @@ def check_sandbox_available() -> str | None:
     return None
 
 
-def verify_read_only_config(settings_path: Path | None = None) -> str | None:
-    """Validate agy's defence-in-depth permission config.
+def _is_str_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
-    This checks the expected file shape; it does not certify runtime enforcement.
-    Seatbelt remains the read-only boundary. A malformed or surprising config
-    returns a refusal string instead of raising.
+
+def verify_seat_settings(data: object) -> str | None:
+    """Validate a decoded settings.json object for the staged private home.
+
+    Checks the expected file shape; Seatbelt remains the read-only boundary.
+    Returns a human-readable error string on invalid shape, else None.
     """
-    path = settings_path or AGY_SETTINGS_PATH
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return (
-            f"agy config not found at {path}. Run `agy` once to sign in, then "
-            f"run the one-time setup (`quorum setup-agy`)."
-        )
-    except OSError as exc:
-        return f"agy config at {path} cannot be read: {exc}"
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        return f"agy config at {path} is not valid JSON: {exc}"
     if not isinstance(data, dict):
-        return f"agy config at {path} must be a JSON object."
+        return "agy seat settings must be a JSON object."
 
     # Google documents false (and omission, whose default is false) as keeping
     # plan access while disabling fallback billing from personal AI credits:
     # https://antigravity.google/docs/cli/credits
     if data.get("useG1Credits", False) is not False:
         return (
-            "agy config `useG1Credits` must be false "
+            "agy seat config `useG1Credits` must be false "
             "(prevents spending personal AI credits after plan quota is exhausted)."
         )
     if data.get("toolPermission") != "always-proceed":
-        return "agy config `toolPermission` must be `always-proceed`."
+        return "agy seat config `toolPermission` must be `always-proceed`."
     if data.get("allowNonWorkspaceAccess") is True:
-        return "agy config has unsafe `allowNonWorkspaceAccess: true`."
+        return "agy seat config has unsafe `allowNonWorkspaceAccess: true`."
 
     perms = data.get("permissions", {})
     if not isinstance(perms, dict):
-        return "agy config `permissions` must be a JSON object."
+        return "agy seat config `permissions` must be a JSON object."
     # Fail CLOSED on ANY malformed permission list -- not just `deny`. A malformed
-    # sibling (`allow`/`ask` as a dict, or any list holding a non-string) could make
-    # agy reject the whole permissions block and fall back to always-proceed,
-    # nullifying the deny rules. So the safety gate refuses on any non-list[str]
-    # permission list, mirroring the builder. (This also makes the set() below
-    # crash-safe: deny is now confirmed hashable strings. Never raises.)
+    # sibling (`allow`/`ask` as a dict, or any list holding a non-string) could
+    # make agy reject the whole permissions block and fall back to always-proceed.
     for key in ("allow", "deny", "ask"):
         if key in perms and not _is_str_list(perms[key]):
             return (
-                f"agy config `permissions.{key}` must be a JSON array of strings; "
-                "refusing to certify read-only. Fix it or run `quorum setup-agy`."
+                f"agy seat config `permissions.{key}` must be a JSON array of strings; "
+                "refusing to certify read-only."
             )
+
     deny = set(perms.get("deny", []))
-    missing = [rule for rule in REQUIRED_DENY if rule not in deny]
-    if missing:
+    if "command(*)" in deny:
         return (
-            "agy config is not read-only: permissions.deny is missing "
-            + ", ".join(missing)
-            + ". Run `quorum setup-agy`."
+            "agy seat config `permissions.deny` must not contain `command(*)` "
+            "(the seat lists and searches through allowlisted read commands)."
+        )
+    missing_deny = [rule for rule in SEAT_REQUIRED_DENY if rule not in deny]
+    if missing_deny:
+        return (
+            "agy seat config is not read-only: permissions.deny is missing "
+            + ", ".join(missing_deny)
+            + "."
+        )
+
+    allow = set(perms.get("allow", []))
+    missing_allow = [rule for rule in SEAT_REQUIRED_ALLOW if rule not in allow]
+    if missing_allow:
+        return (
+            "agy seat config is incomplete: permissions.allow is missing "
+            + ", ".join(missing_allow)
+            + "."
         )
     return None
 
 
-def _is_str_list(value: object) -> bool:
-    return isinstance(value, list) and all(isinstance(item, str) for item in value)
-
-
-def _merge_permissions(existing_perms: dict) -> dict:
-    """Union our required allow/deny into existing permissions, preserving the
-    user's extra rules and any other keys (e.g. `ask`). Our rules come first;
-    duplicates are dropped order-preserving. Every permission list we touch or
-    preserve (`allow`/`deny`/`ask`) must be a JSON array of strings -- a malformed
-    shape is refused (ValueError) rather than written back unvalidated, and a
-    non-string entry is rejected before it can crash dict.fromkeys (unhashable)."""
-    for key in ("allow", "deny", "ask"):
-        if key in existing_perms and not _is_str_list(existing_perms[key]):
-            raise ValueError(
-                f"agy settings `permissions.{key}` must be a JSON array of strings"
-            )
-    merged = dict(existing_perms)  # preserves `ask` + unrelated keys
-    for key, required in (("allow", _READ_ONLY_ALLOW), ("deny", REQUIRED_DENY)):
-        current = existing_perms.get(key, [])
-        merged[key] = list(dict.fromkeys([*required, *current]))
-    return merged
-
-
-def build_read_only_settings(existing: dict) -> dict:
-    """Union the read-only block onto `existing`, preserving unrelated keys and
-    the user's existing permissions. Pure + idempotent. Raises ValueError on a
-    structurally surprising `permissions` shape (we refuse rather than silently
-    discard). The untyped-JSON boundary (non-dict top level) is validated by the
-    caller, `write_read_only_settings`."""
-    existing_perms = existing.get("permissions", {})
-    if not isinstance(existing_perms, dict):
-        raise ValueError("agy settings `permissions` must be a JSON object")
-    merged = dict(existing)
-    merged["useG1Credits"] = False
-    merged["allowNonWorkspaceAccess"] = False
-    merged["toolPermission"] = "always-proceed"
-    merged["permissions"] = _merge_permissions(existing_perms)
-    return merged
-
-
-def write_read_only_settings(settings_path: Path | None = None) -> Path:
-    """One-time setup: union the read-only block into the existing settings and
-    write it back atomically. REFUSES (raises ValueError) on a malformed existing
-    file rather than overwriting it -- agy and the user also own this file."""
-    path = settings_path or AGY_SETTINGS_PATH
-    existing: dict = {}
-    if path.exists():
-        try:
-            raw = path.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise ValueError(f"cannot read agy settings at {path}: {exc}") from exc
-        if raw.strip():  # empty file is fine; malformed is not
-            try:
-                loaded = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"agy settings at {path} is not valid JSON ({exc}); fix or "
-                    "remove it -- refusing to overwrite."
-                ) from exc
-            if not isinstance(loaded, dict):
-                raise ValueError(f"agy settings at {path} must be a JSON object.")
-            existing = loaded
-    # settings.json's parent may not exist yet (a fresh agy install that has
-    # never run) -- _atomic_write_json (shared, agents/base.py) does not mkdir
-    # on the caller's behalf, unlike this function's old private copy did.
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(path, build_read_only_settings(existing))
-    return path
-
-
-def ensure_read_only_config(settings_path: Path | None = None) -> str | None:
-    """Verify the defence-in-depth config and attempt one merge-preserving repair.
-
-    Returns None when the expected file shape is present (possibly after a
-    self-heal), else a human-readable refusal reason. Seatbelt remains the
-    read-only boundary.
-
-    Why self-heal: agy owns this global file and can reset it on upgrade (observed
-    on the v1.0.13 bump -- it dropped the read-only block). Rather than make the
-    seat go dark until the user re-runs `setup-agy`, repair it in place. Safety is
-    preserved three ways: (1) the repair adds the read-only block without loosening
-    it and disables personal-credit fallback; (2) `write_read_only_settings`
-    REFUSES (raises) on a malformed/unrecognized config, so a file we don't
-    understand is never clobbered -- we keep refusing instead; and (3) the seat
-    proceeds only on the post-repair re-verify, never on an assumed result."""
-    err = verify_read_only_config(settings_path)
-    if err is None:
-        return None
+def check_private_agy_home() -> str | None:
+    """Stage a real private agy home, verify its settings and agent, and clean up."""
+    private: _PrivateAgyHome | None = None
     try:
-        path = write_read_only_settings(settings_path)
-    except (ValueError, OSError) as exc:
-        return f"{err} (auto-repair could not run: {exc})"
-    logger.warning(
-        "agy council config was missing/incomplete and was self-healed "
-        "(read-only rules enforced and personal-credit fallback disabled; "
-        "merge-preserving rewrite at %s). Original reason: %s",
-        path,
-        err,
-    )
-    return verify_read_only_config(settings_path)
+        private = _stage_private_agy_home()
+        settings_path = private.root / ".gemini" / "antigravity-cli" / "settings.json"
+        loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+        err = verify_seat_settings(loaded)
+        if err is not None:
+            return err
+        agent_md = (
+            private.root
+            / ".gemini"
+            / "config"
+            / "agents"
+            / AGY_SEAT_AGENT_NAME
+            / "agent.md"
+        )
+        if not agent_md.is_file():
+            return f"staged agy seat agent definition missing at {agent_md}."
+    except (OSError, ValueError) as exc:
+        return f"could not verify private agy home: {exc}"
+    finally:
+        if private is not None:
+            _retire_private_agy_home(private)
+    return None
 
 
 def _agy_version(binary: str = "agy") -> str | None:
@@ -1207,7 +1140,7 @@ _AGY_BACKEND_LABEL_RE = re.compile(
 # Per-run --log-file target dir: agy's own log dir. A distinct prefix keeps
 # these apart from agy's cli-*.log files; uuid names keep concurrent council
 # sessions from colliding.
-AGY_RUN_LOG_DIR = AGY_SETTINGS_PATH.parent / "log"
+AGY_RUN_LOG_DIR = AGY_GEMINI_DIR / "antigravity-cli" / "log"
 AGY_RUN_LOG_MAX_FILES = 20
 # Kept failure logs leave the transient pool at keep time and live under their
 # own prefix with their own cap. Before this split, one live verifier pass
@@ -1219,9 +1152,9 @@ _KEPT_LOG_PREFIX = "code-quorum-kept-"
 
 
 def _new_run_log_path() -> Path:
-    # The dir is NOT guaranteed: `quorum setup-agy` writes settings.json without
-    # ever launching agy, so a signed-in fresh install can lack log/ -- and a
-    # missing --log-file dir would fail every seat run.
+    # The dir is NOT guaranteed: quorum never writes global agy state before a
+    # run, so a signed-in fresh install can lack log/ -- and a missing
+    # --log-file dir would fail every seat run.
     _ensure_private_dir(AGY_RUN_LOG_DIR, parents=True)
     path = AGY_RUN_LOG_DIR / f"code-quorum-run-{uuid.uuid4().hex}.log"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1863,19 +1796,6 @@ class GeminiCliAgent(Agent):
         gate = _sandbox_gate(cwd, start, "agy seat")
         if gate is not None:
             return gate
-        # Defence in depth, not the boundary: agy 1.1.2 ignored this config in
-        # --print mode. Keep it correct across release-specific behavior and catch
-        # a tampered config, while Seatbelt supplies the stable guarantee.
-        config_err = ensure_read_only_config()
-        if config_err is not None:
-            return AgentResult(
-                agent=self.name,
-                output="",
-                error=f"agy seat refusing to run: {config_err}",
-                returncode=GEMINI_CLI_NOT_READONLY_RC,
-                duration_s=time.monotonic() - start,
-                unavailable_reason="read-only configuration",
-            )
         # Offloaded: check_seat_verified_version spawns `agy --version`, and a
         # blocking subprocess here would stall the other council agents (run() is
         # gathered). Non-fatal -- a warning, never a refusal.

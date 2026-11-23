@@ -129,7 +129,7 @@ git clone https://github.com/sdewell/code-quorum.git
 cd code-quorum
 uv sync
 agy  # complete Google OAuth login, then exit
-uv run quorum setup-agy                    # one-time Gemini seat config
+uv run quorum setup-agy                    # verify isolated Gemini seat staging
 uv run quorum setup-models --host claude   # use --host codex for Codex
 uv run quorum doctor --host claude         # or codex / both
 uv run quorum auth-check --seat gemini --host claude

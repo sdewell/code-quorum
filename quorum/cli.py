@@ -11,8 +11,8 @@ from . import setup_models as sm
 from .agents.gemini_cli import (
     DEFAULT_MODEL,
     GeminiCliAgent,
+    check_private_agy_home,
     check_seat_verified_version,
-    write_read_only_settings,
 )
 from .agents.seat_helper import (
     default_allowed_roots,
@@ -528,29 +528,26 @@ def research(
 
 @app.command(name="setup-agy")
 def setup_agy() -> None:
-    """One-time: write the Antigravity CLI (agy) config the `cli` Gemini backend
-    expects (deny writes/shell/url-fetch/mcp, disable personal-credit fallback).
-    Preserves your existing agy settings; refuses to overwrite a malformed file.
+    """Verify code-quorum's per-run isolated agy seat configuration.
 
-    This config is DEFENCE IN DEPTH, not the read-only guarantee: agy 1.1.2 was
-    verified writing through its deny list in --print mode. The council seat is
-    read-only because it runs agy under a macOS seatbelt sandbox."""
-    try:
-        path = write_read_only_settings()  # argless: resolves the path at call time
-    except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    typer.echo(f"Wrote agy config to {path}.")
+    code-quorum stages its read-only settings.json and code-quorum-seat agent
+    definition per-run inside an isolated HOME, leaving
+    ~/.gemini/antigravity-cli/settings.json untouched for interactive agy use.
+    The council seat is read-only because it runs agy under a macOS seatbelt
+    sandbox."""
+    err = check_private_agy_home()
+    if err is not None:
+        raise typer.BadParameter(err)
+    typer.echo(
+        "code-quorum stages its read-only settings.json and code-quorum-seat "
+        "agent definition per-run inside an isolated HOME and leaves "
+        "~/.gemini/antigravity-cli/settings.json untouched for interactive agy use."
+    )
     typer.echo(
         f"The council's Gemini seat is read-only because it runs agy under a "
         f"seatbelt sandbox (model {DEFAULT_MODEL!r}). Conserve quota with: export "
         "CODE_QUORUM_GEMINI_MODEL=gemini-4-hydrogen-medium, or opt out with: "
         "export CODE_QUORUM_GEMINI_BACKEND=sdk"
-    )
-    typer.echo(
-        "WARNING: this config does NOT make agy read-only outside the council. "
-        "agy 1.1.2 was verified writing files and running shell commands through "
-        "the deny list; behavior varies by release, so treat bare `agy` as "
-        "write-capable."
     )
     version_warn = check_seat_verified_version()
     if version_warn:

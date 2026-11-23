@@ -235,8 +235,10 @@ profile denies reads under `/Users` (including `$HOME`), `/Volumes`,
 tree that holds `$TMPDIR`, except `cwd` and its explicit agy/keychain/cache
 requirements. System paths such as `/System`, `/usr`, `/Library`, and `/opt`
 stay readable. Each Gemini run starts agy with a private HOME, an owner-only
-folder under `$TMPDIR` that holds only a copy of the agy login, settings, and
-`~/.gemini/config`, plus a link to the login keychain. macOS looks for the
+folder under `$TMPDIR` that holds only a copy of the agy login, `installation_id`,
+and `~/.gemini/config`, a clean generated read-only `settings.json`, plus a link
+to the login keychain (leaving `~/.gemini/antigravity-cli/settings.json` untouched).
+macOS looks for the
 default keychain under `$HOME`; without the link it shows a "Keychain Not
 Found" dialog that offers to reset the keychains. The link gives no new
 access, because the profile already allows reads of that one file. The shared agy store under `~/.gemini/antigravity-cli`

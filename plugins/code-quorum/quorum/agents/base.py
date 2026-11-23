@@ -26,7 +26,6 @@ UNAVAILABLE_REASONS = frozenset(
         "no output",
         "not installed",
         "preflight",
-        "read-only configuration",
         "sandbox",
         "seat helper",
         "timeout",
@@ -157,10 +156,7 @@ def has_usage_limit_diagnostic(error: str) -> bool:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Write JSON via temp-file + os.replace so a killed process can never
-    leave a partially-written file. Shared by seat_helper.py (spool files)
-    and gemini_cli.py (agy's settings.json) -- gemini_cli can't import this
-    from seat_helper directly (seat_helper already imports gemini_cli, and a
-    reverse import would cycle), so it lives here instead."""
+    leave a partially-written file (used by seat_helper.py for spool files)."""
     fd, tmp_name = tempfile.mkstemp(
         dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", text=True
     )
