@@ -125,6 +125,33 @@ def test_select_agents_disabled_skip_is_scoped_per_host() -> None:
     assert skipped_claude_host == []
 
 
+def test_select_agents_claude_model_reaches_the_codex_hosted_claude_seat() -> None:
+    from quorum.agents.seat_helper import SeatHelperAgent
+
+    chosen, _ = select_agents(
+        ["claude", "gemini", "opencode"], host="codex", claude_model="claude-fable-5-2"
+    )
+    by_name = {a.name: a for a in chosen}
+    claude = by_name["claude"]
+    assert isinstance(claude, SeatHelperAgent)
+    assert claude.model == "claude-fable-5-2"
+    assert claude.model_source == "per-run"
+    # The other seats are built exactly as without the override.
+    plain, _ = select_agents(["gemini", "opencode"], host="codex")
+    for seat in plain:
+        assert by_name[seat.name].model == seat.model
+        assert getattr(by_name[seat.name], "model_source", None) == getattr(
+            seat, "model_source", None
+        )
+
+
+def test_select_agents_without_claude_model_keeps_the_recorded_claude_model() -> None:
+    mc.record_choice("claude", {"model": "claude-sonnet-5"})
+    [claude] = select_agents(["claude"], host="codex", claude_model=None).agents
+    assert claude.model == "claude-sonnet-5"
+    assert getattr(claude, "model_source", None) == "recorded"
+
+
 def test_validate_mode_passthrough() -> None:
     assert validate_mode("revise") == "revise"
     assert validate_mode("critique") == "critique"
@@ -281,10 +308,10 @@ def test_select_agents_applies_role_assignment() -> None:
 # mirroring the gemini / opencode seat knobs.
 
 
-def test_codex_seat_pins_gpt56_terra_medium_by_default() -> None:
+def test_codex_seat_pins_gpt62_sol_medium_by_default() -> None:
     seat = select_agents(["codex"]).agents[0]
     assert isinstance(seat, CodexAgent)
-    assert seat.model == "gpt-5.6-terra"
+    assert seat.model == "gpt-6.2-sol"
     assert seat.effort == "medium"
 
 
@@ -307,7 +334,7 @@ def test_default_pin_is_unaffected_by_a_real_config_file(tmp_path: Path) -> None
     )
     seat = select_agents(["codex"]).agents[0]
     assert isinstance(seat, CodexAgent)
-    assert seat.model == "gpt-5.6-terra"  # shipped default, untouched by the file above
+    assert seat.model == "gpt-6.2-sol"  # shipped default, untouched by the file above
 
 
 def test_codex_model_env_override_wins(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -325,7 +352,7 @@ def test_codex_model_env_override_empty_falls_back_to_default(
     monkeypatch.setenv("CODE_QUORUM_CODEX_MODEL", "  ")
     seat = select_agents(["codex"]).agents[0]
     assert isinstance(seat, CodexAgent)
-    assert seat.model == "gpt-5.6-terra"
+    assert seat.model == "gpt-6.2-sol"
 
 
 def test_codex_effort_env_override_wins(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -14,6 +14,7 @@ from quorum.council import (
     build_round_prompt,
     run_council,
 )
+from quorum.orchestration import format_liveness, format_rounds, last_round_all_failed
 from quorum.roles import ROLES
 
 
@@ -67,6 +68,109 @@ class _FakeAgent(Agent):
         self.prompts.append(prompt)
         out = self._outputs.pop(0) if self._outputs else ""
         return AgentResult(agent=self.name, output=out, returncode=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff_round", [0, 1])
+@pytest.mark.parametrize("bare_heading", [False, True])
+async def test_review_handoff_is_incomplete_and_excluded_from_later_rounds(
+    handoff_round: int,
+    bare_heading: bool,
+) -> None:
+    # Captured from the clodBall review. Both responses exited successfully.
+    handoffs = [
+        "# Handoff: pending clodBall review\n\n"
+        "The latest request was to prepare this handoff; substantive review "
+        "has not started, and no findings have been established.\n\n"
+        "FILE: path:line\nFINDING: <what is wrong and why>",
+        "# Handoff: clodBall review revision\n\n"
+        "The review has not yet been revised; no findings were independently "
+        "established before this handoff.",
+    ]
+    handoff = handoffs[handoff_round]
+    if bare_heading:
+        handoff = "# Handoff\n" + handoff.partition("\n")[2]
+    earlier_finding = "FILE: a.py:1\nSEVERITY: low\nFINDING: Earlier verified bug."
+    codex = _FakeAgent(
+        "codex", [earlier_finding] * handoff_round + [handoff] * (3 - handoff_round)
+    )
+    codex.role = "skeptic"
+    peer = _FakeAgent("peer", ["No findings."] * 3)
+    rounds = await run_council(
+        agents=[codex, peer],
+        prompt="Review this change",
+        cwd="/",
+        phase="review",
+        rounds=3,
+    )
+
+    assert "skeptic (codex) ⚠ incomplete review" in format_liveness(rounds)
+    assert f"in round {handoff_round + 1}" in format_liveness(rounds)
+    assert len(codex.prompts) == handoff_round + 1
+    assert all(handoff not in prompt for prompt in peer.prompts)
+    result = rounds[handoff_round][0]
+    assert result.returncode == 0
+    assert result.output == handoff
+    assert handoff in format_rounds(rounds)
+    if handoff_round:
+        assert earlier_finding in format_rounds(rounds)
+    assert last_round_all_failed([[result]])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "[agy verification warning: version drift]",
+        "[routing unverified: no routing evidence]",
+        "[routing warning: backend differs]",
+        "[quota reflex: fallback engine used]",
+    ],
+)
+async def test_review_handoff_after_host_diagnostic_is_incomplete(prefix: str) -> None:
+    handoff = "# Handoff: pending review\n\nSubstantive review has not started."
+    output = f"{prefix}\n\n{handoff}"
+    agent = _FakeAgent("gemini", [output, output])
+    rounds = await run_council(
+        agents=[agent],
+        prompt="Q",
+        cwd="/",
+        phase="review",
+        rounds=2,
+    )
+    assert len(rounds) == 1
+    assert "⚠ incomplete review in round 1" in format_liveness(rounds)
+    assert output in format_rounds(rounds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phase", "output"),
+    [
+        ("review", "No findings."),
+        ("review", "FILE: handoff.py:3\nFINDING: Output starts with # Handoff:"),
+        ("review", "HELD handoff.py:3 | low | pending handoff loses cursor"),
+        ("review", "# Handoff parser review\n\nNo findings."),
+        ("review", "# Handoffish: review\n\nNo findings."),
+        ("plan", "# Handoff: implementation plan"),
+    ],
+)
+async def test_handoff_validation_preserves_other_workflow_responses(
+    phase: str,
+    output: str,
+) -> None:
+    agent = _FakeAgent("codex", [output, output])
+    rounds = await run_council(
+        agents=[agent],
+        prompt="Q",
+        cwd="/",
+        phase=phase,
+        rounds=2,
+    )
+    assert len(rounds) == 2
+    assert "✓" in format_liveness(rounds)
+    assert not last_round_all_failed(rounds)
+    assert output in agent.prompts[1]
 
 
 @pytest.mark.asyncio

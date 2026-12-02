@@ -418,6 +418,58 @@ def test_make_claude_agent_env_effort_beats_recorded(
     assert make_claude_agent().effort == "medium"
 
 
+def test_make_claude_agent_per_run_model_beats_env_and_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "models.toml"
+    mc.record_choice("claude", {"model": "claude-sonnet-5", "effort": "xhigh"}, path)
+    monkeypatch.setattr(mc, "CONFIG_PATH", path)
+    monkeypatch.setenv("CODE_QUORUM_CLAUDE_MODEL", "opus")
+
+    seat = make_claude_agent("claude-fable-5-2")
+
+    assert seat.model == "claude-fable-5-2"
+    assert seat.model_source == "per-run"
+    # Effort still resolves the usual way: the recorded value here.
+    assert seat.effort == "xhigh"
+
+
+@pytest.mark.parametrize("override", [None, "", "   "])
+def test_make_claude_agent_without_override_keeps_recorded_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str | None
+) -> None:
+    path = tmp_path / "models.toml"
+    mc.record_choice("claude", {"model": "claude-sonnet-5"}, path)
+    monkeypatch.setattr(mc, "CONFIG_PATH", path)
+
+    seat = make_claude_agent(override)
+
+    assert (seat.model, seat.model_source) == ("claude-sonnet-5", "recorded")
+
+
+def test_make_claude_agent_per_run_model_skips_the_recorded_version_drift_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    # The drift warning says "the recorded model still runs"; with a per-run
+    # model that sentence would be false, so the warning must stay quiet.
+    path = tmp_path / "models.toml"
+    mc.record_choice("claude", {"model": "claude-opus-5", "cli_version": "1.0.0"}, path)
+    monkeypatch.setattr(mc, "CONFIG_PATH", path)
+    monkeypatch.setattr(claude_mod, "_claude_version", lambda binary="claude": "2.0.0")
+
+    with caplog.at_level("WARNING", logger="quorum.model_config"):
+        make_claude_agent("claude-fable-5-2")
+    assert "recorded v1.0.0" not in caplog.text
+
+    with caplog.at_level("WARNING", logger="quorum.model_config"):
+        make_claude_agent()
+    assert "recorded v1.0.0" in caplog.text
+
+
+def test_per_run_source_gets_no_recorded_choice_hint() -> None:
+    assert mc.append_recorded_source_hint("boom", "m", "per-run") == "boom"
+
+
 def test_make_claude_agent_invalid_env_effort_fails_loud(monkeypatch) -> None:
     monkeypatch.setenv("CODE_QUORUM_CLAUDE_EFFORT", "turbo")
 

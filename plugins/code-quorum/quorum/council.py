@@ -9,10 +9,12 @@ resumption, no shared memory between rounds beyond the prompt text we build."""
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Literal
 
 from .agents import Agent, AgentResult
+from .agents.base import HOST_DIAGNOSTIC_PREFIXES
 from .roles import apply_role, rotate_roles
 
 Mode = Literal["revise", "critique"]
@@ -21,6 +23,17 @@ Mode = Literal["revise", "critique"]
 # review a codebase; this is a safety net against an unbounded hang (e.g.
 # a subprocess blocked on an interactive auth prompt), not a tight SLA.
 AGENT_TIMEOUT_S = 900.0
+_HANDOFF_HEADING = re.compile(r"\A#{1,6}[ \t]+handoff[ \t]*(?::|$)", re.I)
+
+
+def _returned_review_handoff(output: str) -> bool:
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(HOST_DIAGNOSTIC_PREFIXES):
+            continue
+        return bool(_HANDOFF_HEADING.match(line))
+    return False
+
 
 # Appended to every revision-round instruction. Round 2+ agents already read
 # the repo in round 1; a reasoning model that re-surveys it from scratch can
@@ -279,11 +292,14 @@ async def run_council(
             # already stamped the model that actually answered; never
             # overwrite it with the configured one.
             res.model = res.model or a.model
+            res.review_incomplete = phase == "review" and _returned_review_handoff(
+                res.output
+            )
         all_rounds.append(round_results)
         prior_roles = dict(current_roles)
         prior_outputs = {
             res.agent: res.output
             for res in round_results
-            if res.returncode == 0 and res.output
+            if res.returncode == 0 and res.output and not res.review_incomplete
         }
     return all_rounds

@@ -285,29 +285,35 @@ def resolve_seat_choice(
     valid_efforts: frozenset[str],
     effort_label: str,
     version_fn: Callable[[], str | None],
+    per_run: str | None = None,
 ) -> tuple[str, str, str]:
     """Resolve `seat`'s (model, effort, source) -- shared by make_claude_agent
     and make_codex_agent, which otherwise duplicated this whole chain modulo a
     few strings.
 
-    Model resolves via resolve_model: per_run(none here) > env `model_env_var`
-    > a recorded `quorum setup-models` choice > `shipped_model`. Effort
+    Model resolves via resolve_model: `per_run` (a council call's own ask,
+    source "per-run") > env `model_env_var` > a recorded `quorum
+    setup-models` choice > `shipped_model`. Effort
     resolves env `effort_env_var` > a recorded choice's `effort` >
     `shipped_effort`; the env and recorded values are both validated against
     `valid_efforts` (raising ValueError with `effort_label` naming what was
     expected -- recorded values need it here because load_config skips effort
     validation on disabled tables). When a recorded choice carries a
     `cli_version`, calls `version_fn()` and warns once (never raises) on
-    drift against the installed CLI -- the recorded model still runs.
+    drift against the installed CLI -- the recorded model still runs. With a
+    `per_run` model the recorded model does not run, so that warning is
+    skipped.
 
     `version_fn` is the caller's OWN `_x_version` wrapper, passed in by the
     caller's bare reference at its own call site -- so a test that
     monkeypatches e.g. `codex_mod._codex_version` before calling
     `make_codex_agent()` is still honored; this function never imports or
     captures a seat module's version function itself."""
+    # A blank ask counts as no ask, like a blank env var.
+    per_run = (per_run or "").strip() or None
     model, source = resolve_model(
         seat,
-        per_run=None,
+        per_run=per_run,
         env_value=os.environ.get(model_env_var, "").strip() or None,
         shipped=shipped_model,
     )
@@ -337,7 +343,7 @@ def resolve_seat_choice(
             )
         effort = recorded_effort or shipped_effort
     recorded_version = recorded.get("cli_version") if recorded else None
-    if recorded_version is not None:
+    if recorded_version is not None and per_run is None:
         installed = version_fn()
         if installed is not None and installed != recorded_version:
             warn_version_drift(seat, installed, recorded_version)

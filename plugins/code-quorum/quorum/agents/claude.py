@@ -244,7 +244,10 @@ def _claude_version(binary: str = "claude") -> str | None:
     return probe_cli_version(binary)
 
 
-def make_claude_agent() -> ClaudeAgent:
+def make_claude_agent(model_override: str | None = None) -> ClaudeAgent:
+    """Build the claude seat. `model_override` is a council call's own ask
+    (`claude_model`); it beats the env var and the recorded choice for this
+    seat only, and leaves effort resolution unchanged."""
     model, effort, source = resolve_seat_choice(
         "claude",
         model_env_var=MODEL_ENV_VAR,
@@ -254,5 +257,6 @@ def make_claude_agent() -> ClaudeAgent:
         valid_efforts=VALID_EFFORTS,
         effort_label="Claude effort",
         version_fn=_claude_version,
+        per_run=model_override,
     )
     return ClaudeAgent(model=model, effort=effort, model_source=source)

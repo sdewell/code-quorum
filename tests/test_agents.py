@@ -4,6 +4,7 @@ import logging
 import os
 import sqlite3
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -44,6 +45,9 @@ from quorum.agents.opencode import (
     make_opencode_agent,
 )
 
+# Captured at import, before conftest's autouse fixture patches the resolver.
+_REAL_CODEX_HOME_FN = codex_mod._real_codex_home
+
 
 def test_codex_build_command_shape() -> None:
     cmd = CodexAgent().build_command(cwd="/tmp/x", output_file="/tmp/out.txt")
@@ -63,9 +67,12 @@ def test_codex_build_command_pins_model_and_effort() -> None:
     # The codex seat must pin its model + reasoning effort so it never floats with
     # the ambient ~/.codex config (which silently pulled in GPT-5.3 Spark once).
     cmd = CodexAgent().build_command(cwd="/tmp/x", output_file="/tmp/o")
-    assert cmd[cmd.index("-m") + 1] == "gpt-5.6-terra"
+    assert cmd[cmd.index("-m") + 1] == "gpt-6.2-sol"
     assert "-c" in cmd
     assert 'model_reasoning_effort="medium"' in cmd
+    # File credential storage, so a refreshed login cannot move to an OS keyring
+    # entry keyed to the throwaway CODEX_HOME (and drop the auth.json link).
+    assert cmd[cmd.index('cli_auth_credentials_store="file"') - 1] == "-c"
     assert cmd[-1] == "-"  # stdin marker stays last
 
 
@@ -159,14 +166,17 @@ async def test_codex_run_recorded_source_failure_gets_hint(
 
 @pytest.mark.asyncio
 async def test_codex_run_strips_research_provider_environment(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     captured: dict[str, object] = {}
     for name in RESEARCH_PROVIDER_ENV_VARS:
         monkeypatch.setenv(name, "must-not-reach-codex")
     for name in ("ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "OPENROUTER_API_KEY"):
         monkeypatch.setenv(name, "unrelated-secret")
-    monkeypatch.setenv("CODEX_HOME", "/tmp/codex-auth")
+    real_codex_home = tmp_path / "real-codex-home"
+    real_codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(real_codex_home))
+    monkeypatch.setattr(codex_mod, "_real_codex_home", lambda: real_codex_home)
 
     async def _fake_spawn(*_a: object, **kwargs: object) -> _FakeCodexProc:
         captured.update(kwargs)
@@ -188,7 +198,9 @@ async def test_codex_run_strips_research_provider_environment(
     assert "ANTHROPIC_API_KEY" not in env
     assert "AWS_SECRET_ACCESS_KEY" not in env
     assert "OPENROUTER_API_KEY" not in env
-    assert env["CODEX_HOME"] == "/tmp/codex-auth"
+    # The seat's CODEX_HOME is the private one, never the user's.
+    assert env["CODEX_HOME"] == env["HOME"] + "/.codex"
+    assert env["CODEX_HOME"] != str(real_codex_home)
     assert "PATH" in env
 
 
@@ -266,6 +278,207 @@ async def test_codex_run_recorded_source_missing_binary_gets_no_hint(
     assert result.returncode == 127
     assert result.unavailable_reason == "not installed"
     assert "quorum setup-models" not in result.error
+
+
+# --- codex seat: private HOME / CODEX_HOME ------------------------------------
+#
+# The seat must not run in the user's real HOME: codex scans ~/.agents/skills
+# and ~/.codex/skills and advertises them to the model (a personal "handoff"
+# skill once replaced a review). Each run gets a private home holding only a
+# link to the real auth.json.
+
+
+@pytest.fixture
+def fake_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A stand-in for the real Codex home, with a login and things that must
+    never reach the seat. The resolver is patched before anything writes."""
+    real = tmp_path / "real-codex-home"
+    (real / "skills" / "x").mkdir(parents=True)
+    (real / "skills" / "x" / "SKILL.md").write_text("personal skill", encoding="utf-8")
+    (real / "config.toml").write_text("model = 'personal'\n", encoding="utf-8")
+    (real / "auth.json").write_bytes(b'{"token": "seed"}')
+    monkeypatch.setattr(codex_mod, "_real_codex_home", lambda: real)
+    return real
+
+
+def _spawn_recording(
+    monkeypatch: pytest.MonkeyPatch,
+    seen: dict[str, object],
+    during_run: object = None,
+) -> None:
+    """Fake codex: records the launch env and what the private home held at
+    launch; `during_run(private_codex_home)` runs while the seat is running."""
+
+    async def _fake_spawn(*_a: object, **kwargs: object) -> _FakeCodexProc:
+        env = cast(dict[str, str], kwargs["env"])
+        seen["env"] = env
+        codex_home = Path(env["CODEX_HOME"])
+        seen["codex_home"] = codex_home
+        seen["entries"] = sorted(p.name for p in codex_home.iterdir())
+        seen["home_entries"] = sorted(p.name for p in Path(env["HOME"]).iterdir())
+        auth = codex_home / "auth.json"
+        seen["auth_at_launch"] = auth.read_bytes()
+        seen["auth_is_link"] = auth.is_symlink()
+        seen["auth_target"] = auth.resolve()
+        lock = codex_home / "auth.lock"
+        seen["lock_is_link"] = lock.is_symlink()
+        seen["lock_link"] = os.readlink(lock) if lock.is_symlink() else None
+        seen["codex_home_mode"] = codex_home.stat().st_mode & 0o777
+        return _FakeCodexProc(returncode=0)
+
+    async def _fake_communicate(
+        proc: object, stdin: bytes | None = None, *, pgid: int
+    ) -> tuple[bytes, bytes]:
+        if during_run is not None:
+            cast(Callable[[Path], None], during_run)(cast(Path, seen["codex_home"]))
+        return (b"", b"")
+
+    monkeypatch.setattr(codex_mod.asyncio, "create_subprocess_exec", _fake_spawn)
+    monkeypatch.setattr(codex_mod, "communicate_or_kill", _fake_communicate)
+
+
+@pytest.mark.asyncio
+async def test_codex_run_launches_in_private_home_linking_only_auth(
+    fake_codex_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+    _spawn_recording(monkeypatch, seen)
+
+    await CodexAgent().run(prompt="x", cwd="/tmp")
+
+    env = cast(dict[str, str], seen["env"])
+    assert env["HOME"] != str(Path.home())
+    assert env["HOME"] != str(fake_codex_home.parent)
+    assert env["CODEX_HOME"] == env["HOME"] + "/.codex"
+    # auth.json is a link to the real file, not a copy.
+    assert seen["auth_is_link"] is True
+    assert seen["auth_target"] == fake_codex_home / "auth.json"
+    assert seen["auth_at_launch"] == b'{"token": "seed"}'
+    assert seen["codex_home_mode"] == 0o700
+    # Codex locks auth.lock in its CODEX_HOME before saving a login, so the
+    # lock is linked too (even though the fake real home has none yet).
+    assert seen["lock_is_link"] is True
+    assert seen["lock_link"] == str(fake_codex_home / "auth.lock")
+    # Nothing else from the real Codex home: no skills, no config.
+    assert seen["entries"] == ["auth.json", "auth.lock"]
+    assert seen["home_entries"] == [".codex"]
+    assert not Path(env["HOME"]).exists()
+    # Retiring the home must not follow the link and delete the real login.
+    assert (fake_codex_home / "auth.json").read_bytes() == b'{"token": "seed"}'
+
+
+@pytest.mark.asyncio
+async def test_codex_run_login_written_through_the_link_reaches_the_real_file(
+    fake_codex_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    def _refresh_through_link(codex_home: Path) -> None:
+        # Opening the private path for writing follows the link; it does not
+        # replace it, as Codex 0.173.0 does.
+        with open(codex_home / "auth.json", "wb") as fh:
+            fh.write(b'{"token": "refreshed"}')
+        # The real file holds it now, before retirement runs: Codex's own
+        # write is what updates it, so no compare-then-replace race remains.
+        real = fake_codex_home / "auth.json"
+        assert real.read_bytes() == b'{"token": "refreshed"}'
+
+    _spawn_recording(monkeypatch, seen, _refresh_through_link)
+
+    await CodexAgent().run(prompt="x", cwd="/tmp")
+
+    assert (fake_codex_home / "auth.json").read_bytes() == b'{"token": "refreshed"}'
+
+
+def _replace_link_with_file(codex_home: Path) -> None:
+    (codex_home / "auth.json").unlink()
+    (codex_home / "auth.json").write_bytes(b'{"token": "detached"}')
+
+
+def _remove_link(codex_home: Path) -> None:
+    (codex_home / "auth.json").unlink()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("break_link", [_replace_link_with_file, _remove_link])
+async def test_codex_run_warns_and_leaves_the_real_login_when_the_link_is_broken(
+    break_link: Callable[[Path], None],
+    fake_codex_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seen: dict[str, object] = {}
+    _spawn_recording(monkeypatch, seen, break_link)
+
+    with caplog.at_level(logging.WARNING, logger="quorum.agents.codex"):
+        await CodexAgent().run(prompt="x", cwd="/tmp")
+
+    # The seat never writes the real login itself.
+    assert (fake_codex_home / "auth.json").read_bytes() == b'{"token": "seed"}'
+    assert any("codex login" in r.getMessage() for r in caplog.records)
+    env = cast(dict[str, str], seen["env"])
+    assert not Path(env["HOME"]).exists()
+
+
+@pytest.mark.asyncio
+async def test_codex_run_without_a_login_stages_a_home_without_auth(
+    fake_codex_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (fake_codex_home / "auth.json").unlink()
+    homes: list[Path] = []
+    entries: list[str] = []
+
+    async def _fake_spawn(*_a: object, **kwargs: object) -> _FakeCodexProc:
+        env = cast(dict[str, str], kwargs["env"])
+        homes.append(Path(env["HOME"]))
+        entries.extend(p.name for p in Path(env["CODEX_HOME"]).iterdir())
+        return _FakeCodexProc(returncode=1)
+
+    async def _fake_communicate(
+        proc: object, stdin: bytes | None = None, *, pgid: int
+    ) -> tuple[bytes, bytes]:
+        return (b"", b"not logged in")
+
+    monkeypatch.setattr(codex_mod.asyncio, "create_subprocess_exec", _fake_spawn)
+    monkeypatch.setattr(codex_mod, "communicate_or_kill", _fake_communicate)
+
+    result = await CodexAgent().run(prompt="x", cwd="/tmp")
+
+    assert result.error == "not logged in"
+    assert entries == []
+    assert len(homes) == 1
+    assert not homes[0].exists()
+    assert not (fake_codex_home / "auth.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_codex_run_removes_private_home_when_binary_is_missing(
+    fake_codex_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    homes: list[str] = []
+
+    async def _missing(*_a: object, **kwargs: object) -> None:
+        homes.append(cast(dict[str, str], kwargs["env"])["HOME"])
+        raise FileNotFoundError
+
+    monkeypatch.setattr(codex_mod.asyncio, "create_subprocess_exec", _missing)
+
+    result = await CodexAgent().run(prompt="x", cwd="/tmp")
+
+    assert result.returncode == 127
+    assert len(homes) == 1
+    assert not Path(homes[0]).exists()
+
+
+def test_real_codex_home_prefers_codex_home_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # conftest patches the resolver for every test; restore the real one here.
+    monkeypatch.setattr(codex_mod, "_real_codex_home", _REAL_CODEX_HOME_FN)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "elsewhere"))
+    assert codex_mod._real_codex_home() == tmp_path / "elsewhere"
+    monkeypatch.setenv("CODEX_HOME", "")
+    assert codex_mod._real_codex_home() == Path.home() / ".codex"
 
 
 def test_gemini_build_config_read_only() -> None:
@@ -2474,3 +2687,23 @@ def test_unpinned_backends_flags_servers_outside_the_pin() -> None:
     assert unpinned(model, {"Novita": 3, "Parasail": 1, "(none)": 1}) == []
     assert unpinned(model, {"Novita": 3, "DeepInfra": 2}) == ["DeepInfra"]
     assert unpinned("deepseek/deepseek-v4-pro", {"DeepInfra": 2}) == []
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected", "source"),
+    [
+        ("", "gpt-6.2-sol", "recorded"),
+        ("   ", "gpt-6.2-sol", "recorded"),
+        ("  gpt-6.2-astra  ", "gpt-6.2-astra", "per-run"),
+    ],
+)
+def test_codex_per_call_model_trims_whitespace_and_ignores_blank_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested, expected, source
+) -> None:
+    path = _cfg(tmp_path)
+    mc.record_choice("codex", {"model": "gpt-6.2-sol", "effort": "high"}, path)
+    monkeypatch.setattr(mc, "CONFIG_PATH", path)
+    seat = make_codex_agent(requested)
+    assert seat.model == expected
+    assert seat.model_source == source
+    assert seat.effort == "high"

@@ -609,6 +609,10 @@ _TRANSIENT_RETRY_DELAY_S = 1.0
 # next polite slot instead. Per-process best effort;
 # separate processes still race.
 _rate_next_free = 0.0
+# Monotonic time before which no initial or retry export.arxiv.org request may
+# fire. arXiv's 3-second rule applies across all queries from the process
+# (multiple semantic lanes, in-lane retries, and concurrent q_research calls).
+_arxiv_next_free = 0.0
 
 
 def _claim_rate_slot(now: float) -> float | None:
@@ -616,12 +620,30 @@ def _claim_rate_slot(now: float) -> float | None:
     full. Successful claims push the next slot one polite gap further out.
     Atomic on the event loop (no await between read and write), and pure
     bookkeeping so serialization is testable without sleeping."""
-    global _rate_next_free
-    fire_at = max(now + _RATE_PAUSE_S, _rate_next_free)
+    global _rate_next_free, _arxiv_next_free
+    fire_at = max(now + _RATE_PAUSE_S, _rate_next_free, _arxiv_next_free)
     if fire_at > now + _MAX_RATE_WAIT_S:
         return None
     _rate_next_free = fire_at + _RATE_PAUSE_S
+    _arxiv_next_free = _rate_next_free
     return fire_at
+
+
+def _claim_arxiv_slot(now: float) -> float:
+    """Return the delay (in seconds) before the next polite export.arxiv.org
+    request may fire (`0.0` when idle, or the remaining gap after the previous
+    reservation) and advance the window."""
+    global _arxiv_next_free, _rate_next_free
+    cursor = max(_arxiv_next_free, _rate_next_free)
+    if cursor <= now:
+        delay = 0.0
+        fire_at = now
+    else:
+        delay = cursor - now
+        fire_at = cursor
+    _arxiv_next_free = fire_at + _RATE_PAUSE_S
+    _rate_next_free = _arxiv_next_free
+    return delay
 
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
@@ -764,6 +786,11 @@ async def search_arxiv(
             reason="export.arxiv.org refused this machine within the last "
             f"{int(_ARXIV_REFUSAL_COOLDOWN_S // 60)} minutes"
         )
+    headers = (
+        {"User-Agent": f"code-quorum (mailto:{openalex_email})"}
+        if openalex_email
+        else {"User-Agent": "code-quorum"}
+    )
     resp = await client.get(
         _ARXIV_URL,
         params={
@@ -771,6 +798,7 @@ async def search_arxiv(
             "max_results": limit,
             "sortBy": "relevance",
         },
+        headers=headers,
         timeout=timeout,
     )
     if resp.status_code in _ARXIV_REFUSED_STATUSES:
@@ -2689,7 +2717,13 @@ def validate_sources(sources: Iterable[str]) -> set[str]:
     return chosen
 
 
-async def _contained(name: str, factory, query: str):
+async def _contained(
+    name: str,
+    factory,
+    query: str,
+    *,
+    fallback_on_failure: Callable[[str, str], Awaitable[list]] | None = None,
+):
     """Run one source's query with a bounded single retry, converting any final
     failure into an error string so a dead source never sinks its peers.
     `factory` builds the source coroutine from a query string, so the retry can
@@ -2728,21 +2762,63 @@ async def _contained(name: str, factory, query: str):
                 # so a case-/spacing-only 'shorter' query never triggers a
                 # wasted, semantically identical retry (round-3 review).
                 return name, None, err, None, attempt_query
+            if name == "arxiv":
+                now = time.monotonic()
+                fire_at = _claim_rate_slot(now)
+                if fire_at is None:
+                    return name, None, err, None, attempt_query
+                if _RATE_PAUSE_S > 0.0:
+                    await asyncio.sleep(max(0.0, fire_at - now))
             attempt_query = reworked
         elif cls == "rate":
-            fire_at = _claim_rate_slot(time.monotonic())
+            now = time.monotonic()
+            fire_at = _claim_rate_slot(now)
             if fire_at is None:
+                if (
+                    fallback_on_failure is not None
+                    and not _is_arxiv_refused(err.lower())
+                    and isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code == 429
+                ):
+                    try:
+                        value = await fallback_on_failure(
+                            attempt_query,
+                            "export.arxiv.org rate-limited the query with HTTP 429",
+                        )
+                        return name, value, None, None, attempt_query
+                    except Exception as fb_exc:  # noqa: BLE001
+                        err = f"{name}: {type(fb_exc).__name__}: {fb_exc}"
                 return name, None, err, None, attempt_query
-            await asyncio.sleep(max(0.0, fire_at - time.monotonic()))
+            await asyncio.sleep(max(0.0, fire_at - now))
         else:
             await asyncio.sleep(_TRANSIENT_RETRY_DELAY_S)
     try:
         value = await factory(attempt_query)
     except Exception as exc:  # noqa: BLE001 -- retry also failed; surface it
+        retry_err = f"{name}: {type(exc).__name__}: {exc}"
+        if (
+            fallback_on_failure is not None
+            and not _is_arxiv_refused(retry_err.lower())
+            and isinstance(exc, httpx.HTTPStatusError)
+            and exc.response.status_code == 429
+        ):
+            try:
+                value = await fallback_on_failure(
+                    attempt_query,
+                    "export.arxiv.org rate-limited the query with HTTP 429",
+                )
+                rework_note = (
+                    f'retried after auto-shortening query to "{attempt_query}"'
+                    if attempt_query != query
+                    else None
+                )
+                return name, value, None, rework_note, attempt_query
+            except Exception as fb_exc:  # noqa: BLE001
+                retry_err = f"{name}: {type(fb_exc).__name__}: {fb_exc}"
         return (
             name,
             None,
-            f"{name}: {type(exc).__name__}: {exc}",
+            retry_err,
             None,
             attempt_query,
         )
@@ -2916,21 +2992,43 @@ async def research_topic(
     }
     factories = {name: fn for name, fn in all_factories.items() if name in sources}
 
+    def arxiv_fallback(q: str, reason: str) -> Awaitable[list[Paper]]:
+        return _search_arxiv_via_openalex(
+            client,
+            q,
+            limit=limit,
+            timeout=timeout,
+            email=email,
+            api_key=openalex_api_key,
+            reason=reason,
+        )
+
     async def run_lane(
         lane: str, query: str, name: str, factory: Callable
     ) -> tuple[str, str, str, list | None, str | None, str | None]:
         source, value, error, note, actual_query = await _contained(
-            name, factory, query
+            name,
+            factory,
+            query,
+            fallback_on_failure=arxiv_fallback if name == "arxiv" else None,
         )
         return lane, actual_query, source, value, error, note
 
     async def run_source(name: str, factory: Callable) -> list:
+        if name == "arxiv":
+            delay = _claim_arxiv_slot(time.monotonic())
+            if delay > 0.0:
+                await asyncio.sleep(delay)
         results: list = []
         for lane_index, (lane, query) in enumerate(lanes):
             if lane_index > 0 and name not in _PAPER_SOURCES:
                 break
             if lane_index > 0 and name == "arxiv":
-                await asyncio.sleep(_RATE_PAUSE_S)
+                # Sleep the claimed delay, not a fixed gap: a concurrent call
+                # may already hold the next slot.
+                delay = _claim_arxiv_slot(time.monotonic())
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
             results.append(await run_lane(lane, query, name, factory))
         return results
 

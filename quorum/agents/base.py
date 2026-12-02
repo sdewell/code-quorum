@@ -15,6 +15,13 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+# Status lines prepended by the host before the seat's own answer.
+HOST_DIAGNOSTIC_PREFIXES = (
+    "[agy verification warning:",
+    "[routing unverified:",
+    "[routing warning:",
+    "[quota reflex:",
+)
 # asyncio.TimeoutError is an alias for builtin TimeoutError on Python
 # 3.11+; we only support 3.13+, so the builtin catches both.
 _CLEANUP_WAIT_ERRORS = (TimeoutError, asyncio.CancelledError)
@@ -102,6 +109,9 @@ class AgentResult:
     # providers and cannot safely identify authentication, timeout, helper, or
     # empty-output failures on their own.
     unavailable_reason: str = ""
+    # Review workflow validation is independent of the subprocess exit status.
+    # Preserve the raw output while excluding an off-task handoff from priors.
+    review_incomplete: bool = False
 
 
 class Agent(ABC):

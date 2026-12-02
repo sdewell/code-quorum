@@ -3138,7 +3138,10 @@ def test_legacy_all_zero_paper_recovery_preserves_distinctive_artifact_tokens():
 
 
 @pytest.mark.asyncio
-async def test_arxiv_400_retry_retains_multiple_domain_terms():
+async def test_arxiv_400_retry_retains_multiple_domain_terms(monkeypatch):
+    import quorum.research as research_mod
+
+    monkeypatch.setattr(research_mod, "_RATE_PAUSE_S", 0.0)
     calls: list[str] = []
 
     def handler(request):
@@ -3159,7 +3162,12 @@ async def test_arxiv_400_retry_retains_multiple_domain_terms():
 
 
 @pytest.mark.asyncio
-async def test_arxiv_400_retry_preserves_distinctive_artifact_tokens_and_shortens():
+async def test_arxiv_400_retry_preserves_distinctive_artifact_tokens_and_shortens(
+    monkeypatch,
+):
+    import quorum.research as research_mod
+
+    monkeypatch.setattr(research_mod, "_RATE_PAUSE_S", 0.0)
     calls: list[str] = []
 
     def handler(request):
@@ -3853,7 +3861,10 @@ async def test_colliding_short_lane_requires_semantic_reanchor():
 
 
 @pytest.mark.asyncio
-async def test_failed_arxiv_shortening_is_not_suggested_again():
+async def test_failed_arxiv_shortening_is_not_suggested_again(monkeypatch):
+    import quorum.research as research_mod
+
+    monkeypatch.setattr(research_mod, "_RATE_PAUSE_S", 0.0)
     async with _client(lambda request: httpx.Response(400, text="bad query")) as client:
         digest = await research_topic(
             "computational experiment provenance reproducibility artifacts",
@@ -4164,7 +4175,41 @@ async def test_arxiv_semantic_lanes_observe_the_polite_gap(monkeypatch):
             client=client,
         )
 
-    assert sleeps == [3.0]
+    assert sleeps == [pytest.approx(3.0, abs=0.05)]
+
+
+@pytest.mark.asyncio
+async def test_arxiv_second_lane_waits_for_concurrent_calls_slot(monkeypatch):
+    """A later semantic lane must sleep the delay its slot claim returns, not a
+    fixed gap: a concurrent call may already hold the next export.arxiv.org slot."""
+    import quorum.research as research_mod
+
+    xml = (_FIXTURES / "arxiv_sample.xml").read_text()
+    gap = 0.3
+    monkeypatch.setattr(research_mod, "_RATE_PAUSE_S", gap)
+    fired: list[float] = []
+
+    async def handler(request):
+        fired.append(research_mod.time.monotonic())
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, text=xml)
+
+    async with _client(handler) as client:
+        await asyncio.gather(
+            research_topic(
+                "diffusion flow matching",
+                query_lanes=["diffusion flow matching", "score generative models"],
+                sources={"arxiv"},
+                client=client,
+            ),
+            research_topic(
+                "optimal transport sinkhorn", sources={"arxiv"}, client=client
+            ),
+        )
+
+    fired.sort()
+    gaps = [b - a for a, b in zip(fired, fired[1:], strict=False)]
+    assert all(g >= gap - 0.02 for g in gaps), gaps
 
 
 @pytest.mark.asyncio
@@ -4239,11 +4284,14 @@ async def test_multi_lane_papers_are_balanced_and_capped_per_source():
 
 
 @pytest.mark.asyncio
-async def test_research_topic_auto_retries_arxiv_400_with_shorter_query():
+async def test_research_topic_auto_retries_arxiv_400_with_shorter_query(monkeypatch):
     """An arXiv 400 (query too long / has operators) is mechanically fixable, so
     research_topic reworks to scorable domain terms and resubmits ONCE inside the
     tool -- the orchestrator never sees the first-attempt failure it would use as
     an excuse to fall back on its own knowledge. The rework is surfaced as a note."""
+    import quorum.research as research_mod
+
+    monkeypatch.setattr(research_mod, "_RATE_PAUSE_S", 0.0)
     xml = (_FIXTURES / "arxiv_sample.xml").read_text()
     calls: list[str] = []
 
@@ -4970,6 +5018,217 @@ async def test_search_huggingface_fulltext_hit_parsed_and_outranks_zero_match_id
     assert "esm" in models[0].tags
     assert "license:mit" in models[0].tags
     assert models[0].description == "ESM-2 is a protein language model for structure."
+
+
+@pytest.mark.asyncio
+async def test_search_arxiv_sends_user_agent_header():
+    xml = (_FIXTURES / "arxiv_sample.xml").read_text()
+    seen_ua: list[str] = []
+
+    def handler(request):
+        seen_ua.append(request.headers.get("user-agent", ""))
+        return httpx.Response(200, text=xml)
+
+    async with _client(handler) as client:
+        await search_arxiv(
+            client,
+            "diffusion",
+            limit=5,
+            timeout=5.0,
+            openalex_email="researcher@example.edu",
+        )
+
+    assert seen_ua == ["code-quorum (mailto:researcher@example.edu)"]
+
+
+@pytest.mark.asyncio
+async def test_arxiv_400_rework_observes_shared_arxiv_rate_gap(
+    monkeypatch,
+):
+    """arXiv's 3-second rule applies between ANY two export.arxiv.org requests,
+    not just between semantic lanes. A 400 query rework on arxiv must claim a
+    polite _RATE_PAUSE_S slot from the shared pacer rather than firing 0s later
+    or colliding with another call's initial request, and must bail out rather
+    than firing unpaced when the retry queue is saturated."""
+    import quorum.research as research_mod
+
+    xml = (_FIXTURES / "arxiv_sample.xml").read_text()
+    sleeps: list[float] = []
+    now = 100.0
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    def handler_400(request):
+        sq = request.url.params.get("search_query", "")
+        if "survey" in sq:
+            return httpx.Response(400, text="bad request")
+        return httpx.Response(200, text=xml)
+
+    monkeypatch.setattr(research_mod, "_RATE_PAUSE_S", 3.0)
+    monkeypatch.setattr(research_mod, "_arxiv_next_free", 0.0)
+    monkeypatch.setattr(research_mod, "_rate_next_free", 0.0)
+    monkeypatch.setattr(research_mod.time, "monotonic", lambda: now)
+    monkeypatch.setattr(research_mod.asyncio, "sleep", fake_sleep)
+
+    # First reserve an initial arXiv slot at t=100 (fires at 100, next free=103).
+    assert research_mod._claim_arxiv_slot(now) == 0.0
+    # A 400 rework at t=100 must see _arxiv_next_free=103 and push the next
+    # initial request to 106 rather than colliding at 103.
+    async with _client(handler_400) as client:
+        digest = await research_topic(
+            "FLUX.2 identity preserving adapter survey",
+            sources={"arxiv"},
+            client=client,
+        )
+
+    assert digest.papers and not digest.errors
+    assert sleeps == [3.0, 6.0]
+
+    # When the retry wait horizon is saturated (> _MAX_RATE_WAIT_S), a 400 rework
+    # must bail out and return the contained 400 error rather than firing unpaced.
+    calls_saturated: list[str] = []
+
+    def handler_saturated(request):
+        calls_saturated.append(request.url.params.get("search_query", ""))
+        return httpx.Response(400, text="bad request")
+
+    monkeypatch.setattr(research_mod, "_rate_next_free", now + 100.0)
+    async with _client(handler_saturated) as client:
+        saturated_digest = await research_topic(
+            "FLUX.2 identity preserving adapter survey",
+            sources={"arxiv"},
+            client=client,
+        )
+
+    assert len(calls_saturated) == 1
+    assert saturated_digest.errors
+
+
+@pytest.mark.asyncio
+async def test_arxiv_400_then_429_fallback_keeps_both_shortening_and_provenance_notes(
+    monkeypatch,
+):
+    """When attempt 1 hits an arXiv 400 (auto-shortening the query) and attempt 2
+    hits HTTP 429 (falling back to OpenAlex's arXiv index), the digest records
+    both the auto-shortening retry note and the OpenAlex provenance note."""
+    import quorum.research as research_mod
+
+    monkeypatch.setattr(research_mod, "_RATE_PAUSE_S", 0.0)
+
+    def handler(request):
+        if request.url.host == "export.arxiv.org":
+            sq = request.url.params.get("search_query", "")
+            if "survey" in sq:
+                return httpx.Response(400, text="bad request")
+            return httpx.Response(429, text="Too Many Requests")
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    _openalex_arxiv_work("FLUX.2 identity adapter", "2401.10001")
+                ]
+            },
+        )
+
+    async with _client(handler) as client:
+        digest = await research_topic(
+            "FLUX.2 identity preserving adapter survey",
+            sources={"arxiv"},
+            limit=3,
+            client=client,
+        )
+
+    assert not digest.errors
+    [note] = digest.notes
+    assert 'retried after auto-shortening query to "FLUX.2 identity preserving"' in note
+    assert "served from OpenAlex's arXiv index" in note
+
+
+@pytest.mark.asyncio
+async def test_concurrent_research_topic_calls_pace_arxiv_requests(monkeypatch):
+    """Separate or back-to-back q_research calls in the same process must pace
+    initial export.arxiv.org requests across calls through the shared arXiv
+    pacer so three parallel calls do not hit export.arxiv.org at once."""
+    import quorum.research as research_mod
+
+    xml = (_FIXTURES / "arxiv_sample.xml").read_text()
+    sleeps: list[float] = []
+    now = 100.0
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    def handler(request):
+        return httpx.Response(200, text=xml)
+
+    monkeypatch.setattr(research_mod, "_RATE_PAUSE_S", 3.0)
+    monkeypatch.setattr(research_mod, "_arxiv_next_free", 0.0)
+    monkeypatch.setattr(research_mod.time, "monotonic", lambda: now)
+    monkeypatch.setattr(research_mod.asyncio, "sleep", fake_sleep)
+
+    async with _client(handler) as client:
+        await asyncio.gather(
+            research_topic("diffusion flow matching", sources={"arxiv"}, client=client),
+            research_topic(
+                "optimal transport sinkhorn", sources={"arxiv"}, client=client
+            ),
+            research_topic("score matching langevin", sources={"arxiv"}, client=client),
+        )
+
+    assert sleeps == [3.0, 6.0]
+
+
+@pytest.mark.asyncio
+async def test_research_topic_arxiv_persistent_429_falls_back_to_openalex(
+    monkeypatch,
+):
+    """When export.arxiv.org still fails after its bounded retry with a 429
+    rate limit, research_topic falls back to OpenAlex's arXiv index for that
+    lane instead of failing the lane with INFRASTRUCTURE."""
+    import quorum.research as research_mod
+
+    monkeypatch.setattr(research_mod, "_RATE_PAUSE_S", 0.0)
+    monkeypatch.setattr(research_mod, "_TRANSIENT_RETRY_DELAY_S", 0.0)
+    seen_hosts: list[str] = []
+
+    def handler(request):
+        seen_hosts.append(request.url.host)
+        if request.url.host == "export.arxiv.org":
+            return httpx.Response(429, text="Too Many Requests")
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    _openalex_arxiv_work(
+                        "Conflict-free replicated data types", "1806.10254"
+                    ),
+                    _openalex_arxiv_work(
+                        "Replicated data types for sync", "2109.10554"
+                    ),
+                    _openalex_arxiv_work(
+                        "Conflict-free data types in practice", "2205.11303"
+                    ),
+                ]
+            },
+        )
+
+    async with _client(handler) as client:
+        digest = await research_topic(
+            "conflict-free replicated data types",
+            sources={"arxiv"},
+            limit=3,
+            client=client,
+        )
+
+    assert not digest.errors
+    assert [p.identifier for p in digest.papers] == [
+        "1806.10254",
+        "2109.10554",
+        "2205.11303",
+    ]
+    assert seen_hosts == ["export.arxiv.org", "export.arxiv.org", "api.openalex.org"]
+    assert any("served from OpenAlex's arXiv index" in n for n in digest.notes)
 
 
 def test_huggingface_lane_with_card_text_is_graded_like_a_repo():

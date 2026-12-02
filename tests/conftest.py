@@ -14,6 +14,16 @@ def _isolate_openrouter_keychain(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_codex_home(tmp_path, monkeypatch):
+    from quorum.agents import codex
+
+    # CodexAgent.run links the real auth.json into a private home, and a write
+    # through that link reaches the real file; no test may touch the
+    # developer's ~/.codex.
+    monkeypatch.setattr(codex, "_real_codex_home", lambda: tmp_path / "no-codex-home")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_agy_run_log_dir(request, tmp_path, monkeypatch):
     from quorum.agents import gemini_cli
 
@@ -64,6 +74,8 @@ def _isolate_arxiv_refusal_marker(tmp_path, monkeypatch):
     monkeypatch.setattr(
         _research_mod, "ARXIV_REFUSAL_MARKER", tmp_path / "arxiv-export-refused-until"
     )
+    monkeypatch.setattr(_research_mod, "_arxiv_next_free", 0.0)
+    monkeypatch.setattr(_research_mod, "_rate_next_free", 0.0)
 
 
 @pytest.fixture(autouse=True)

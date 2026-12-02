@@ -17,7 +17,8 @@ are not credential-free. For subprocess-backed seat execution and authentication
 Code Quorum builds a positive environment allowlist from basic runtime names and
 explicit adapter additions instead of passing the ambient host environment. The
 Claude adapter additionally permits `CLAUDE_CONFIG_DIR` and its selected
-`CLAUDE_CODE_OAUTH_TOKEN`, Codex permits `CODEX_HOME`, and OpenCode receives its
+`CLAUDE_CODE_OAUTH_TOKEN`, Codex runs with a private `HOME` and `CODEX_HOME`
+(see the Codex seat note below), and OpenCode receives its
 resolved `OPENROUTER_API_KEY` after its other environment values have been
 filtered.
 
@@ -45,7 +46,24 @@ Authentication failures follow each adapter's actual behavior rather than one
 uniform promise. A missing OpenRouter key prevents OpenCode use, and a
 missing `GEMINI_API_KEY` prevents the opt-in Gemini SDK backend. Claude and agy
 subscription failures make those seats unavailable. Codex delegates login
-handling to its CLI and reports a failed run. Research sources follow the
+handling to its CLI and reports a failed run. Codex note: each seat run starts
+`codex exec` with a fresh private `HOME` and a `CODEX_HOME` of `<private>/.codex`.
+That directory holds only links to the real `auth.json` and `auth.lock`, so
+Codex does not load or advertise the user's skills, config, or rules from the
+real Codex home or `~/.agents/skills`. The seat never writes the real
+`auth.json`: Codex writes a refreshed login through the link (checked by reading
+the Codex sources of 0.149.0, 0.169.0 and 0.173.0). The `auth.lock` link makes
+the seat and the user's own Codex take turns on a login refresh. The seat pins
+`cli_auth_credentials_store="file"`, so a refreshed login is not saved to an OS
+keyring entry for the throwaway home. If a link is replaced or removed anyway,
+the seat logs a warning and leaves the real login alone; a `codex login` may be
+needed. The private directory is then deleted; deleting it removes the links,
+not the real files. Limits: this is not filesystem confinement, and the seat's
+read-only shell can still read files under the real home by absolute path. The
+private home removes the user's personal skills (`~/.agents/skills`,
+`~/.codex/skills`); skills inside the folder under review still load (between
+the working directory and its Git root), and a run whose working directory is
+the home folder itself loads that folder's `.agents/skills`. Research sources follow the
 provider-specific anonymous behavior documented in the README. Code Quorum does
 not borrow another provider's environment credential for a failed route.
 
@@ -66,7 +84,7 @@ cannot apply its boundary refuses to run rather than degrading:
 
 | Host | Seat | Boundary |
 |---|---|---|
-| Claude Code | Codex | `codex exec --ephemeral --ignore-user-config --ignore-rules -s read-only` |
+| Claude Code | Codex | `codex exec --ephemeral --ignore-user-config --ignore-rules -s read-only`, run in a private `HOME`/`CODEX_HOME` that links only `auth.json` and `auth.lock` (hides personal skills and config; not filesystem confinement) |
 | Claude Code | Gemini/agy | macOS Seatbelt profile; refuses if the profile smoke test fails |
 | Claude Code | OpenCode | isolated HOME plus read-only OpenCode permissions |
 | Codex | Claude | shared helper; `claude -p` with only `Read,Glob,Grep`, no session persistence |
@@ -104,9 +122,12 @@ the shell. The sandbox confines that shell:
 
 The tool list is not the boundary; the sandbox decides what any tool can
 reach. Live checks prove the shell is refused a workspace write, a program not
-on the list, a TCP connection (zsh's built-in and `curl`), and a read outside
-`cwd`. Each check first proves its shell ran, so a refusal cannot pass by
-default. Kernel probes in `tests/test_agy_shell_containment.py` also prove the
+on the list, a TCP connection (zsh's built-in and `curl`; this network canary
+runs on `Gemini 4 Hydrogen (Medium)` because Gemini 4 Carbon's server-side
+safety filter deterministically blocks prompts containing `zmodload zsh/net/tcp
+&& ztcp`, while Seatbelt enforces network denial on the process regardless of
+model), and a read outside `cwd`. Each check first proves its shell ran, so a
+refusal cannot pass by default. Kernel probes in `tests/test_agy_shell_containment.py` also prove the
 shell cannot read agy's OAuth token or the keychain, or open another terminal.
 
 Each agy attempt writes a diagnostic log containing routing/error evidence and
@@ -235,8 +256,11 @@ profile denies reads under `/Users` (including `$HOME`), `/Volumes`,
 tree that holds `$TMPDIR`, except `cwd` and its explicit agy/keychain/cache
 requirements. System paths such as `/System`, `/usr`, `/Library`, and `/opt`
 stay readable. Each Gemini run starts agy with a private HOME, an owner-only
-folder under `$TMPDIR` that holds only a copy of the agy login, `installation_id`,
-and `~/.gemini/config`, a clean generated read-only `settings.json`, plus a link
+folder under `$TMPDIR` that holds only a copy of the agy login and `installation_id`,
+a clean generated read-only `settings.json`, a clean `.gemini/config/` holding
+only the staged `code-quorum-seat/agent.md` and minimal `default-cli-project.json`
+(never copying the user's `~/.gemini/config` hooks, skills, MCP configs, or
+projects), plus a link
 to the login keychain (leaving `~/.gemini/antigravity-cli/settings.json` untouched).
 macOS looks for the
 default keychain under `$HOME`; without the link it shows a "Keychain Not

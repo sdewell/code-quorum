@@ -193,14 +193,15 @@ update procedure. Review it before enabling unattended workflows.
 
 ## Configuration
 
-Each seat resolves its model through one ladder, first hit wins: per-run flag
--> environment variable -> the choice recorded by `quorum setup-models` -> the
-shipped pin. Recorded choices never change silently; a seat that cannot honor
-one fails loudly while the rest of the council continues.
+Model precedence is per-call override → environment → `quorum setup-models`
+saved choice → shipped default. Saved choices persist. A seat that cannot run
+its selection fails while the quorum continues.
+
+Skystorm's Codex stages use `gpt-6.2-astra`; other unconfigured calls use `gpt-6.2-sol`.
 
 ```bash
 uv run quorum setup-models --host claude
-uv run quorum setup-models --seat codex --model gpt-5.6-terra --effort medium
+uv run quorum setup-models --seat codex --model gpt-6.2-sol --effort high
 ```
 
 | Variable | Effect |

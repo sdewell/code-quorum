@@ -193,6 +193,15 @@ GeminiModelOption = Annotated[
         "Beats CODE_QUORUM_GEMINI_MODEL.",
     ),
 ]
+ClaudeModelOption = Annotated[
+    str | None,
+    typer.Option(
+        "--claude-model",
+        help="Run the claude seat on this model for this invocation only (an id "
+        "the claude CLI accepts, e.g. claude-fable-5-2). Beats "
+        "CODE_QUORUM_CLAUDE_MODEL. Needs a host other than claude.",
+    ),
+]
 ResearchOption = Annotated[
     bool,
     typer.Option(
@@ -260,12 +269,27 @@ def q_brainstorm(
     gemini_model: GeminiModelOption = None,
     host: HostOption = None,
     verbose: VerboseOption = False,
+    claude_model: ClaudeModelOption = None,
+    codex_model: Annotated[
+        str | None,
+        typer.Option(
+            "--codex-model",
+            help="Run the Codex seat on this model for this call only. "
+            "Ignored when the selected roster has no Codex seat.",
+        ),
+    ] = None,
 ) -> None:
     """Generate divergent ideas in parallel from each agent, grounded in a
     prior-art digest by default (research-first; --no-research opts out)."""
     target_cwd = cwd or Path.cwd()
     chosen, skipped = _bp(
-        select_agents, agents, roles, gemini_model=gemini_model, host=host
+        select_agents,
+        agents,
+        roles,
+        gemini_model=gemini_model,
+        claude_model=claude_model,
+        host=host,
+        codex_model=codex_model,
     )
     _require_live_seats(chosen, skipped)
     # Fetch the digest BEFORE the council so round 1 generates from the

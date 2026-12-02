@@ -185,6 +185,8 @@ async def q_brainstorm_start(
     verbose: bool = False,
     host: str | None = None,
     skip_disabled: bool = False,
+    claude_model: str | None = None,
+    codex_model: str | None = None,
 ) -> dict[str, str]:
     """Start a q-brainstorm run in the background. Returns {"job_id":
     str} immediately. Each agent contributes 3-5 distinct ideas with
@@ -217,8 +219,20 @@ async def q_brainstorm_start(
     use their default stance.
 
     `gemini_model`, when supplied, runs the gemini seat on that agy model for
-    this invocation only (an id exactly as printed by `agy models`, e.g.
-    'claude-opus-5-5-high').
+    this invocation only (an agy slug or display name, e.g.
+    'claude-opus-5-5-high' or 'Gemini 4 Neon (High)'). Skystorm supplies
+    'Gemini 4 Neon (High)' for dreaming (ignored with a warning when
+    CODE_QUORUM_GEMINI_BACKEND=sdk is active); other unconfigured CLI calls use
+    Gemini 4 Carbon (High).
+
+    `claude_model`, when supplied, runs the claude seat on that model for this
+    invocation only (a model id the claude CLI accepts, e.g. 'claude-fable-5-2').
+    It has no effect when Claude is the host, because the host is not a seat.
+
+    `codex_model`, when supplied, overrides the Codex seat model for this
+    call. Skystorm supplies gpt-6.2-astra for dreaming and grounding. Other
+    calls keep the environment, recorded choice, and shipped default ladder.
+    The parameter has no effect when the selected roster has no Codex seat.
 
     `skip_disabled`, with an explicit `agents` list, leaves out any listed
     seat the user marked disabled in `quorum setup-models` (reported as
@@ -235,6 +249,8 @@ async def q_brainstorm_start(
         gemini_model=gemini_model,
         host=host,
         skip_disabled=skip_disabled,
+        claude_model=claude_model,
+        codex_model=codex_model,
     )
     if not chosen:
         return await _no_live_seats_job(skipped)
@@ -291,7 +307,7 @@ async def q_validate_start(
     maintainer, analyst, neutral, visionary, pioneer).
 
     `gemini_model`, when supplied, runs the gemini seat on that agy model for
-    this invocation only (an id exactly as printed by `agy models`, e.g.
+    this invocation only (an agy slug or display name, e.g.
     'claude-opus-5-5-high').
 
     Expected wall-clock to completion: 1-8min default; 4-15min when
@@ -378,7 +394,7 @@ async def q_review_start(
     neutral, visionary, pioneer).
 
     `gemini_model`, when supplied, runs the gemini seat on that agy model for
-    this invocation only (an id exactly as printed by `agy models`, e.g.
+    this invocation only (an agy slug or display name, e.g.
     'claude-opus-5-5-high').
 
     Expected wall-clock to completion: 1-8min default; 4-15min when

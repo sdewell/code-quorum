@@ -328,6 +328,47 @@ def test_q_skystorm_skill_uses_brainstorm_engine_with_grounding() -> None:
     assert "grounding" in text
 
 
+def test_skystorm_pins_astra_for_both_codex_stages() -> None:
+    text = _skill("q-skystorm")
+    for step, next_step in (("## Step 3", "## Step 4"), ("## Step 5", "## Step 6")):
+        stage = text.split(step)[1].split(next_step)[0]
+        model_bullet = stage.split("- `codex_model`:", 1)[1].split("\n- ", 1)[0]
+        assert '`"gpt-6.2-astra"`' in model_bullet
+        assert "`--no-research`" in model_bullet
+    assert "gpt-6.2-astra" not in _skill("q-brainstorm")
+
+
+def test_skystorm_pins_neon_high_for_gemini_dream_stage_on_both_hosts() -> None:
+    from quorum.agents.gemini_cli import (
+        DEFAULT_MODEL,
+        SKYSTORM_MODEL,
+        SKYSTORM_MODEL_CATALOG_SLUG,
+    )
+
+    claude_text = _skill("q-skystorm")
+    claude_step3 = claude_text.split("## Step 3")[1].split("## Step 4")[0]
+    claude_bullet = claude_step3.split("- `gemini_model`:", 1)[1].split("\n- ", 1)[0]
+    assert f'`"{SKYSTORM_MODEL}"`' in claude_bullet
+    assert f"`{DEFAULT_MODEL}`" in claude_bullet
+    assert "`--no-research`" in claude_bullet
+    assert "CODE_QUORUM_GEMINI_BACKEND" not in claude_bullet
+
+    codex_path = _SKILLS_DIR / "q-skystorm" / "references" / "codex-host.md"
+    codex_step3 = (
+        codex_path.read_text(encoding="utf-8")
+        .split("## Step 3")[1]
+        .split("## Step 4")[0]
+    )
+    codex_bullet = codex_step3.split("- `gemini_model`:", 1)[1].split("\n- ", 1)[0]
+    assert f'`"{SKYSTORM_MODEL}"`' in codex_bullet
+    assert f"`{DEFAULT_MODEL}`" in codex_bullet
+    assert "`--no-research`" in codex_bullet
+    assert "CODE_QUORUM_GEMINI_BACKEND" not in codex_bullet
+
+    assert SKYSTORM_MODEL not in _skill("q-brainstorm")
+    assert SKYSTORM_MODEL_CATALOG_SLUG not in _skill("q-brainstorm")
+
+
 def test_q_skystorm_stage1_pins_agents_explicitly() -> None:
     """Stage 1 must pin the agent roster explicitly rather than relying on the
     server's default host roster (resolve_host("claude").default_agents) — a
@@ -565,6 +606,15 @@ def test_research_skills_treat_collisions_as_semantic_reanchors() -> None:
         assert "semantic failure" in text
         assert "never mechanically shorten" in text
         assert "filtered usable evidence" in text
+
+
+def test_codex_skystorm_dream_stage_runs_the_claude_seat_on_fable() -> None:
+    path = _SKILLS_DIR / "q-skystorm" / "references" / "codex-host.md"
+    text = path.read_text(encoding="utf-8")
+    step3 = text.split("## Step 3")[1].split("## Step 4")[0]
+    flat = " ".join(step3.split())
+
+    assert '`claude_model`: `"claude-fable-5-2"`' in flat
 
 
 def test_codex_skystorm_reference_keeps_anchor_and_pivot_collision_contract() -> None:

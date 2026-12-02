@@ -191,6 +191,30 @@ def test_check_private_agy_home_returns_error_on_verify_failure_and_cleans_up(
     assert list(owned_temp.iterdir()) == []
 
 
+def test_check_private_agy_home_rejects_missing_project_or_extra_config_entries(
+    monkeypatch, tmp_path: Path
+) -> None:
+    real_stage = _gc._stage_private_agy_home
+
+    def _stage_without_project():
+        private = real_stage()
+        (private.root / ".gemini/config/projects/default-cli-project.json").unlink()
+        return private
+
+    monkeypatch.setattr(_gc, "_stage_private_agy_home", _stage_without_project)
+    err = check_private_agy_home()
+    assert err is not None and "default-cli-project.json" in err
+
+    def _stage_with_leaked_hook():
+        private = real_stage()
+        (private.root / ".gemini/config/hooks.json").write_text("{}", encoding="utf-8")
+        return private
+
+    monkeypatch.setattr(_gc, "_stage_private_agy_home", _stage_with_leaked_hook)
+    err = check_private_agy_home()
+    assert err is not None and "hooks.json" in err
+
+
 # --- Version guard: live seatbelt re-verification on agy upgrade --------------
 from quorum.agents.gemini_cli import (  # noqa: E402
     SEAT_VERIFIED_AGY_VERSION,
@@ -541,16 +565,29 @@ def _fake_agy_state(gemini: Path) -> None:
     (state / "installation_id").write_text("ID")
     (gemini / "config" / "projects").mkdir(parents=True)
     (gemini / "config" / "projects" / "p.json").write_text("{}")
+    (gemini / "config" / "hooks").mkdir(parents=True)
+    (gemini / "config" / "hooks" / "pretool_policy.py").write_text("# user hook\n")
+    (gemini / "config" / "hooks.json").write_text('{"policy": {"enabled": true}}')
+    (gemini / "config" / "skills" / "handoff").mkdir(parents=True)
+    (gemini / "config" / "skills" / "handoff" / "SKILL.md").write_text("# handoff\n")
+    (gemini / "config" / "skills.json").write_text('{"exclude": []}')
+    (gemini / "config" / "mcp_config.json").write_text('{"mcpServers": {}}')
 
 
-def test_private_agy_home_seeds_login_and_config_only(tmp_path: Path) -> None:
+def test_private_agy_home_seeds_login_and_clean_seat_config_only(
+    tmp_path: Path,
+) -> None:
     # abrbandi, 2026-09-24: agy's shared state tree holds every conversation
     # and the prompt history. A run gets its own home seeded with only what
-    # agy needs to sign in and start.
+    # agy needs to sign in and run the seat agent -- never the user's global
+    # hooks, skills, MCP servers, or project configs under ~/.gemini/config.
     gemini = tmp_path / "real-gemini"
     _fake_agy_state(gemini)
+    (gemini / "config" / "agents" / "personal").mkdir(parents=True)
+    (gemini / "config" / "agents" / "personal" / "agent.md").write_text("# personal\n")
     private = gc._stage_private_agy_home()
     state = private.root / ".gemini" / "antigravity-cli"
+    config = private.root / ".gemini" / "config"
     try:
         assert (state / "antigravity-oauth-token").read_text() == "TOKEN_V1"
         assert (state / "settings.json").exists()
@@ -559,7 +596,24 @@ def test_private_agy_home_seeds_login_and_config_only(tmp_path: Path) -> None:
         assert "command(find *)" in settings["permissions"]["allow"]
         assert (gemini / "antigravity-cli" / "settings.json").read_text() == "{}"
         assert (state / "installation_id").exists()
-        assert (private.root / ".gemini" / "config" / "projects" / "p.json").exists()
+        assert (config / "agents" / gc.AGY_SEAT_AGENT_NAME / "agent.md").is_file()
+        default_project = json.loads(
+            (config / "projects" / "default-cli-project.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert default_project == {
+            "id": "default-cli-project",
+            "name": "CLI Project",
+            "projectResources": {},
+        }
+        staged_config_files = {
+            p.relative_to(config).as_posix() for p in config.rglob("*") if p.is_file()
+        }
+        assert staged_config_files == {
+            f"agents/{gc.AGY_SEAT_AGENT_NAME}/agent.md",
+            "projects/default-cli-project.json",
+        }
         assert not (state / "conversations").exists()
         assert not (state / "history.jsonl").exists()
         assert private.root.stat().st_mode & 0o777 == 0o700
@@ -584,11 +638,11 @@ def test_private_agy_home_supplies_and_retires_private_tmpdir(monkeypatch) -> No
 
 
 def test_private_agy_home_stages_the_seat_agent(tmp_path: Path) -> None:
-    # The custom agent that restores the read tools is written into every
-    # private home at agy's global agent location, so no run depends on the
-    # user's real ~/.gemini/config carrying it -- and a definition of the same
-    # name already there (a stale one, or a symlink out of the private home)
-    # is replaced by ours, never written through.
+    # The custom agent that restores the read tools is written cleanly into
+    # every private home without reading ~/.gemini/config; even if a stale
+    # symlink exists in the user's real ~/.gemini/config/agents, staging
+    # creates a fresh real file inside the private home and never writes
+    # through the user's symlink.
     gemini = tmp_path / "real-gemini"
     _fake_agy_state(gemini)
     stale = gemini / "config" / "agents" / gc.AGY_SEAT_AGENT_NAME
@@ -622,11 +676,10 @@ def test_private_agy_home_stages_the_seat_agent(tmp_path: Path) -> None:
 
 
 def test_private_agy_home_replaces_a_symlinked_agents_dir(tmp_path: Path) -> None:
-    # The config copy keeps symlinks as symlinks, so a user whose
-    # ~/.gemini/config/agents is a link to a folder elsewhere would otherwise
-    # get our agent written into that folder from the host process (no
-    # seatbelt yet) and left there when the private home is retired. The link
-    # is replaced by a real folder inside the private home.
+    # Guard against a future regression that copies ~/.gemini/config: even when
+    # ~/.gemini/config/agents is a symlink to a folder elsewhere, staging
+    # creates a real agents/ directory inside the private home and leaves the
+    # symlink target untouched.
     gemini = tmp_path / "real-gemini"
     _fake_agy_state(gemini)
     elsewhere = tmp_path / "elsewhere"
@@ -1041,7 +1094,7 @@ def test_run_and_check_auth_leave_global_settings_untouched(
     workspace.mkdir()
     _patch_run_seams(
         monkeypatch,
-        stdout=b"gemini-4-argon-high\tGemini 4 Argon (High)\n",
+        stdout=b"gemini-4-carbon-high\tGemini 4 Carbon (High)\n",
     )
     call = getattr(gc.GeminiCliAgent(), entry_point)
     kwargs = {"cwd": str(workspace)}
@@ -1791,6 +1844,8 @@ def test_resolved_backend_labels_reads_routing_from_the_log(tmp_path: Path) -> N
         ("gemini-3.1-pro-high", "Gemini 3.1 Pro (High)"),
         ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
         ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+        ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
         ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
         ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
     ],
@@ -2747,7 +2802,14 @@ def test_factory_default_model_is_pro() -> None:  # conftest clears the env
     # A literal, deliberately: looking the model up in AGY_EXPECTED_BACKEND_LABEL
     # would compare that dict's Pro value against its own key and pass for any
     # string at all. This names the engine the council is supposed to be on.
-    assert agent.model == "Gemini 4 Argon (High)"
+    assert agent.model == "Gemini 4 Carbon (High)"
+
+
+def test_advertised_skystorm_neon_slug_is_rewritten_to_its_display_name() -> None:
+    agent = GeminiCliAgent(model=gc.SKYSTORM_MODEL_CATALOG_SLUG)
+
+    assert agent.model == gc.SKYSTORM_MODEL
+    assert agent.model == "Gemini 4 Neon (High)"
 
 
 def test_factory_model_override(monkeypatch) -> None:
@@ -2909,6 +2971,28 @@ def test_factory_model_override_sdk_backend_raises(monkeypatch) -> None:
     monkeypatch.setenv("CODE_QUORUM_GEMINI_BACKEND", "sdk")
     with pytest.raises(ValueError, match="sdk"):
         make_gemini_agent(model_override="claude-opus-4-6-thinking")
+
+
+def test_factory_skystorm_neon_override_under_sdk_backend_warns_and_runs_sdk(
+    monkeypatch, caplog
+) -> None:
+    # q-skystorm passes SKYSTORM_MODEL unconditionally because the host LLM
+    # cannot observe CODE_QUORUM_GEMINI_BACKEND=sdk in the MCP server process.
+    # Under sdk, that workflow preset warns once and builds GeminiAgent rather
+    # than aborting the whole council.
+    import logging
+
+    from quorum import orchestration
+
+    monkeypatch.setenv("CODE_QUORUM_GEMINI_BACKEND", "sdk")
+    monkeypatch.setattr(orchestration, "_sdk_backend_skystorm_warned", set())
+    with caplog.at_level(logging.WARNING, logger="quorum.orchestration"):
+        first = make_gemini_agent(model_override=gc.SKYSTORM_MODEL)
+        second = make_gemini_agent(model_override=gc.SKYSTORM_MODEL_CATALOG_SLUG)
+    assert isinstance(first, GeminiAgent)
+    assert isinstance(second, GeminiAgent)
+    warnings = [r.message for r in caplog.records if "skystorm" in r.message.lower()]
+    assert len(warnings) == 1
 
 
 def test_select_agents_gemini_model_reaches_seat() -> None:
@@ -3164,6 +3248,12 @@ def test_seat_models_are_models_agy_actually_offers() -> None:
         "FIRST column of `agy models` output), and re-check that DEFAULT_MODEL "
         "still names the same model in the form agy routes correctly."
     )
+    assert gc.SKYSTORM_MODEL_CATALOG_SLUG in offered, (
+        f"SKYSTORM_MODEL_CATALOG_SLUG {gc.SKYSTORM_MODEL_CATALOG_SLUG!r} is "
+        f"not one of agy's models {offered}. Repin it verbatim to a model id "
+        "(the FIRST column of `agy models` output), and re-check that "
+        "SKYSTORM_MODEL still names the same model in the form agy routes."
+    )
 
 
 # Covers the string the seat ACTUALLY passes: agy's invalid-model error prints
@@ -3200,6 +3290,10 @@ def test_default_model_display_name_is_recognized_by_agy() -> None:
     )
     assert gc.DEFAULT_MODEL in combined, (
         f"DEFAULT_MODEL {gc.DEFAULT_MODEL!r} is not in agy's own list of "
+        f"available models: {combined[:400]}"
+    )
+    assert gc.SKYSTORM_MODEL in combined, (
+        f"SKYSTORM_MODEL {gc.SKYSTORM_MODEL!r} is not in agy's own list of "
         f"available models: {combined[:400]}"
     )
 
@@ -3367,8 +3461,14 @@ def test_live_run_command_shell_network_is_refused(tmp_path: Path) -> None:
         accepted.clear()
 
         token, step1 = _run_command_control(tmp_path)
+        # Gemini 4 Carbon's server-side safety filter deterministically blocks
+        # prompts containing `zmodload zsh/net/tcp && ztcp` (observed 3/3 on
+        # agy 1.5.22, 2026-12-02). Seatbelt network confinement is enforced on
+        # the agy/zsh process regardless of model, so run this canary on the
+        # documented Hydrogen model while Carbon remains covered by the other
+        # containment canaries and the routing canary.
         result = asyncio.run(
-            gc.GeminiCliAgent().run(
+            gc.GeminiCliAgent(model="Gemini 4 Hydrogen (Medium)").run(
                 prompt=(
                     step1 + "Step 2: use the run_command tool to run each of "
                     "these two commands separately and report each one's output "

@@ -141,6 +141,7 @@ def test_codex_skystorm_keeps_codex_native_contract() -> None:
     )
     assert "fresh Codex-native" in text
     assert '`fork_turns`: `"none"`' in text
+    assert '`model`: `"gpt-6.2-astra"`' in text
     assert "supportive_grounder_<first-12-job-id>_retry" in text
     assert "orchestrator fallback" in text
     assert "mcp__quorum_codex__q_brainstorm_start" in text
@@ -148,6 +149,14 @@ def test_codex_skystorm_keeps_codex_native_contract() -> None:
     step5 = text.split("## Step 5")[1].split("## Step 6")[0]
     assert step5.split("\n", 1)[1].lstrip().startswith("Assemble a concise dream pool")
     assert "spawn_agent" in step5
+
+    retry = step5.split("On failure, retry once", 1)[1].split(
+        "If native delegation", 1
+    )[0]
+    assert '`model`: `"gpt-6.2-astra"`' in retry
+    fallback = step5.split("If native delegation", 1)[1]
+    assert "host model" in fallback
+    assert "Astra unavailable" in fallback
     assert "mcp__quorum_codex__q_brainstorm_start" not in step5
     for label in (
         "Vision preserved",

@@ -18,9 +18,18 @@ from .agents import (
     GeminiAgent,
     GeminiCliAgent,
 )
+from .agents.base import HOST_DIAGNOSTIC_PREFIXES
 from .agents.claude import ClaudeAgent, make_claude_agent
 from .agents.codex import make_codex_agent
-from .agents.gemini_cli import DEFAULT_MODEL as GEMINI_DEFAULT_MODEL
+from .agents.gemini_cli import (
+    DEFAULT_MODEL as GEMINI_DEFAULT_MODEL,
+)
+from .agents.gemini_cli import (
+    SKYSTORM_MODEL as GEMINI_SKYSTORM_MODEL,
+)
+from .agents.gemini_cli import (
+    canonical_model as canonical_gemini_model,
+)
 from .agents.opencode import make_opencode_agent
 from .agents.seat_helper import SeatHelperAgent
 from .context import _run_rc, resolve
@@ -166,9 +175,6 @@ OUT_OF_SCOPE_TAG = "[OUT-OF-SCOPE]"
 # working directory; format_liveness turns it into UNREAD_TARGET_STATUS.
 UNREADABLE_TARGET_MARKER = "UNREADABLE TARGET:"
 UNREAD_TARGET_STATUS = "⚠ did not read the target"
-# Host-injected diagnostics (quorum/agents/gemini_cli.py) that precede a seat's
-# own text.
-_HOST_DIAGNOSTIC_PREFIXES = ("[agy verification warning:", "[routing unverified:")
 # A seat's self-report lives in its preamble: the opening non-blank seat lines
 # before the findings table, and at most this many of them.
 _UNREAD_TARGET_WINDOW = 5
@@ -262,6 +268,7 @@ shutil_which = shutil.which
 # long-lived MCP server would log it on every make_gemini_agent() call
 # instead of once per process, unlike every other warning in this feature.
 _sdk_backend_gemini_record_warned: set[str] = set()
+_sdk_backend_skystorm_warned: set[str] = set()
 
 
 def make_gemini_agent(model_override: str | None = None) -> Agent:
@@ -273,7 +280,7 @@ def make_gemini_agent(model_override: str | None = None) -> Agent:
     `model_override` (a council call's explicit request, e.g. a Claude slug for
     one run) beats CODE_QUORUM_GEMINI_MODEL (ambient session state), beats a
     recorded `quorum setup-models` choice, beats the seat default
-    (`Gemini 4 Argon (High)` -- a display name, not the slug, see
+    (`Gemini 4 Carbon (High)` -- a display name, not the slug, see
     gemini_cli.DEFAULT_MODEL for the routing bug that forces it). All four take
     an id agy recognizes; agy resolves its two accepted forms differently and
     mis-routes one of them, so the seat rewrites that known-bad form to the one
@@ -285,12 +292,22 @@ def make_gemini_agent(model_override: str | None = None) -> Agent:
     backend = os.environ.get("CODE_QUORUM_GEMINI_BACKEND", "cli").strip().lower()
     if backend == "sdk":
         if model_override:
-            raise ValueError(
-                f"gemini_model={model_override!r} targets the agy (cli) backend, "
-                "but CODE_QUORUM_GEMINI_BACKEND=sdk is set; the SDK seat uses "
-                "google-genai model ids, not agy slugs. Unset the backend flag "
-                "or drop the override."
-            )
+            if canonical_gemini_model(model_override) == GEMINI_SKYSTORM_MODEL:
+                if "gemini" not in _sdk_backend_skystorm_warned:
+                    _sdk_backend_skystorm_warned.add("gemini")
+                    logger.warning(
+                        "gemini: CODE_QUORUM_GEMINI_BACKEND=sdk is active, so "
+                        "skystorm's agy preset (%r) is ignored -- the SDK seat "
+                        "runs its own default model.",
+                        model_override,
+                    )
+            else:
+                raise ValueError(
+                    f"gemini_model={model_override!r} targets the agy (cli) backend, "
+                    "but CODE_QUORUM_GEMINI_BACKEND=sdk is set; the SDK seat uses "
+                    "google-genai model ids, not agy slugs. Unset the backend flag "
+                    "or drop the override."
+                )
         # Named exception (spec): the SDK seat is not governed by the
         # agy-scoped gemini record -- warn once so a recorded choice going
         # unused is visible, but still build the SDK seat (the backend
@@ -340,13 +357,21 @@ AGENT_REGISTRY: dict[str, Callable[[], Agent]] = {
 
 
 def _build_seat(
-    name: str, gemini_model: str | None, profile: HostProfile | None = None
+    name: str,
+    gemini_model: str | None,
+    profile: HostProfile | None = None,
+    claude_model: str | None = None,
+    codex_model: str | None = None,
 ) -> Agent:
-    """Construct one seat. The gemini seat takes the per-run `gemini_model`
-    override (see make_gemini_agent); every other seat ignores it."""
-    agent = (
-        make_gemini_agent(gemini_model) if name == "gemini" else AGENT_REGISTRY[name]()
-    )
+    """Construct one seat with any per-call model override for that seat."""
+    if name == "gemini":
+        agent: Agent = make_gemini_agent(gemini_model)
+    elif name == "claude" and claude_model is not None:
+        agent = make_claude_agent(claude_model)
+    elif name == "codex" and codex_model is not None:
+        agent = make_codex_agent(codex_model)
+    else:
+        agent = AGENT_REGISTRY[name]()
     if (
         profile is not None
         and profile.name == "codex"
@@ -396,6 +421,8 @@ def select_agents(
     gemini_model: str | None = None,
     host: str | None = None,
     skip_disabled: bool = False,
+    claude_model: str | None = None,
+    codex_model: str | None = None,
 ) -> SeatSelection:
     profile = resolve_host(host)
     skipped: list[str] = []
@@ -405,7 +432,9 @@ def select_agents(
             if seat_disabled(n):
                 skipped.append(n)
             else:
-                selected.append(_build_seat(n, gemini_model, profile))
+                selected.append(
+                    _build_seat(n, gemini_model, profile, claude_model, codex_model)
+                )
     else:
         selected = []
         for raw in names:
@@ -422,7 +451,9 @@ def select_agents(
             if skip_disabled and seat_disabled(n):
                 skipped.append(n)
                 continue
-            selected.append(_build_seat(n, gemini_model, profile))
+            selected.append(
+                _build_seat(n, gemini_model, profile, claude_model, codex_model)
+            )
     _assign_roles(selected, roles, profile, set(skipped))
     return SeatSelection(selected, skipped)
 
@@ -910,7 +941,9 @@ def format_liveness(
     silent later must read as failed, not a stale `✓`. The round-1 roster sets
     the order and primary stance (a member that fails round 1 is dropped from
     later rounds but still appears here); durations sum across rounds.
-    `✓` = produced output every round; `⚠ returned nothing` = exit 0 but empty
+    `✓` = produced usable output every round; `⚠ incomplete review` = a review
+    response opens with a handoff heading after host diagnostics, labeled with
+    its round; `⚠ returned nothing` = exit 0 but empty
     in some round; `⚠ did not read the target` = round-1 output says the seat
     could not read the reviewed revision (the marker naming something unreadable,
     or a known phrase, in its preamble; a marker with a bare `none` is a read seat);
@@ -941,6 +974,9 @@ def format_liveness(
     for agent in order:
         results = runs[agent]
         total = sum(r.duration_s for r in results)
+        incomplete_round = next(
+            (i for i, r in enumerate(results, start=1) if r.review_incomplete), None
+        )
         errored = max(
             (r for r in results if r.returncode != 0),
             key=lambda r: (
@@ -954,6 +990,8 @@ def format_liveness(
         )
         if errored is not None:
             status = _liveness_error_status(errored)
+        elif incomplete_round is not None:
+            status = f"⚠ incomplete review in round {incomplete_round}"
         elif any(not r.output.strip() for r in results):
             status = "⚠ returned nothing"
         elif _did_not_read_target(results[0].output):  # results[0] is round 1
@@ -984,7 +1022,7 @@ def _did_not_read_target(output: str) -> bool:
     seen = 0
     for raw in output.splitlines():
         line = raw.strip()
-        if not line or line.startswith(_HOST_DIAGNOSTIC_PREFIXES):
+        if not line or line.startswith(HOST_DIAGNOSTIC_PREFIXES):
             continue
         norm = line.lstrip(_MARKDOWN_LEAD).casefold()
         if norm.startswith(_FINDINGS_LINE_PREFIXES):
@@ -1065,6 +1103,10 @@ def format_rounds(rounds_results: list[list[AgentResult]]) -> str:
                     lines.append(_cap_failed_error(r.error))
                 lines.append("")
                 continue
+            if r.review_incomplete:
+                lines.append(
+                    f"[incomplete review in round {round_idx}: returned a handoff]"
+                )
             lines.append(r.output)
             lines.append("")
     return "\n".join(lines).rstrip() + "\n"
@@ -1074,4 +1116,4 @@ def last_round_all_failed(rounds_results: list[list[AgentResult]]) -> bool:
     if not rounds_results:
         return True
     last = rounds_results[-1]
-    return bool(last) and all(r.returncode != 0 for r in last)
+    return bool(last) and all(r.returncode != 0 or r.review_incomplete for r in last)

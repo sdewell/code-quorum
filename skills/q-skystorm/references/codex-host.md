@@ -121,6 +121,14 @@ Call `mcp__quorum_codex__q_brainstorm_start` with:
 - `host`: `"codex"`.
 - `agents`: `["claude", "gemini", "opencode"]`.
 - `roles`: `["visionary:claude", "pioneer:gemini", "visionary:opencode"]`.
+- `claude_model`: `"claude-fable-5-2"`. The Claude dreamer runs on Fable for
+  skystorm. Every other workflow resolves the Claude model as usual: the
+  `CODE_QUORUM_CLAUDE_MODEL` variable, then the recorded choice, then the
+  shipped default.
+- `gemini_model`: `"Gemini 4 Neon (High)"` for this skystorm call, including
+  under `--no-research`. Every other workflow resolves the Gemini model as
+  usual: `CODE_QUORUM_GEMINI_MODEL`, then the recorded choice, then the shipped
+  default (`Gemini 4 Carbon (High)`).
 - `skip_disabled`: `true`, unless the user explicitly asked for a seat, so a
   seat marked disabled in `quorum setup-models` is left out instead of failing.
   A `(disabled, skipped)` seat is the user's opt-out, not a degraded council.
@@ -169,6 +177,8 @@ Pass:
 - `task_name`: `"supportive_grounder_<first-12-job-id>"`.
 - `message`: the complete self-contained brief described below.
 - `fork_turns`: `"none"` to avoid inherited conversation.
+- `model`: `"gpt-6.2-astra"`, including under `--no-research` and on the
+  bounded retry below. Keep the host's current model for its independent pass.
 
 When the fresh-context control is unavailable, provide the same self-contained
 brief and state that only the brief should govern the pass.
@@ -213,12 +223,16 @@ same bounded retry/fallback path below.
 Treat output as failed when it is empty, whitespace-only, errored, or missing
 the required labels. On failure, retry once with a fresh native subagent using
 `task_name`: `"supportive_grounder_<first-12-job-id>_retry"`, the same
-`fork_turns`: `"none"`, and the same bounded brief, then wait for that attempt's
-final completion too. Relay a separate `Native grounder:` liveness line for the
+`fork_turns`: `"none"`, `model`: `"gpt-6.2-astra"`, and the same bounded brief,
+then wait for that attempt's final completion too. Relay a separate
+`Native grounder:` liveness line for the
 successful attempt or for both failures.
 
 If native delegation is unavailable or both attempts fail, run the same output
 contract in the main Codex and label it `Native grounder: orchestrator fallback`.
+State `Astra unavailable; grounding used the host model` and name that model
+when known. This fallback uses the current host model and can complete without
+the requested Astra grounder.
 For that fallback pass, suspend the Step 1 ideation role and apply the
 grounder verbosity selected by `--verbose`; use only the separately labelled
 grounder brief as task context. Continue to follow all system, developer, and

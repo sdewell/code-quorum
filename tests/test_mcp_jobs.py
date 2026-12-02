@@ -374,6 +374,50 @@ async def test_mcp_start_tools_expose_gemini_model_schema() -> None:
 
 
 @pytest.mark.asyncio
+async def test_only_brainstorm_start_exposes_claude_model_schema() -> None:
+    """The per-run claude-seat model is a skystorm need, so it lives on the
+    brainstorm path only."""
+    from quorum_mcp.server import mcp as mcp_server
+
+    tools = await mcp_server.list_tools()
+    by_name = {tool.name: tool for tool in tools}
+    prop = by_name["q_brainstorm_start"].inputSchema["properties"].get("claude_model")
+    assert prop is not None
+    assert prop.get("default") is None
+    for name in ("q_plan_start", "q_validate_start", "q_review_start"):
+        assert "claude_model" not in by_name[name].inputSchema["properties"]
+
+
+@pytest.mark.asyncio
+async def test_brainstorm_start_passes_claude_model_to_the_seat(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    from quorum_mcp import server
+
+    captured: dict[str, list] = {}
+
+    async def fake_run_mode(**kwargs):
+        captured["agents"] = kwargs["agents"]
+        return [[]]
+
+    monkeypatch.setattr(server, "run_mode", fake_run_mode)
+    monkeypatch.setattr(server, "format_rounds", lambda r: "rendered")
+
+    out = await server.q_brainstorm_start(
+        topic="t",
+        cwd=str(tmp_path),
+        agents=["claude"],
+        host="codex",
+        claude_model="claude-fable-5-2",
+    )
+    await server.q_await(out["job_id"])
+    [seat] = captured["agents"]
+    assert seat.model == "claude-fable-5-2"
+    assert seat.model_source == "per-run"
+
+
+@pytest.mark.asyncio
 async def test_mcp_start_tools_expose_explicit_host_schema() -> None:
     """Every council start names the orchestrator host so one shared MCP
     manifest can select the correct external roster and containment path."""
@@ -987,3 +1031,86 @@ async def test_q_review_explicit_target_runs_inside_job_with_host_scope(
     assert seen["cwd"] == tmp_path
     assert seen["scope_text"] == "host scope"
     assert "review complete" in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grounding", [False, True])
+@pytest.mark.parametrize("research", [None, "## Evidence\nA portable method."])
+@pytest.mark.parametrize("codex_model", [None, "gpt-6.2-astra"])
+async def test_brainstorm_codex_model_is_per_call_and_preserves_saved_choice(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, grounding, research, codex_model
+) -> None:
+    from quorum import model_config
+    from quorum_mcp import server
+
+    path = tmp_path / "models.toml"
+    model_config.record_choice(
+        "codex", {"model": "gpt-6.2-sol", "effort": "high"}, path
+    )
+    monkeypatch.setattr(model_config, "CONFIG_PATH", path)
+    monkeypatch.setenv("CODE_QUORUM_CODEX_MODEL", "gpt-6.2-sol")
+    captured = []
+
+    async def fake_run_mode(**kwargs):
+        captured.extend(kwargs["agents"])
+        return [[]]
+
+    monkeypatch.setattr(server, "run_mode", fake_run_mode)
+    out = await server.q_brainstorm_start(
+        topic="Portable ideas",
+        cwd=str(tmp_path),
+        host="claude",
+        agents=["codex"],
+        codex_model=codex_model,
+        research=research,
+        grounding=grounding,
+        prior_ideas="An unconventional thread" if grounding else None,
+    )
+    await server.q_await(out["job_id"])
+    [seat] = captured
+    assert seat.model == (codex_model or "gpt-6.2-sol")
+    assert seat.effort == "high"
+    assert seat.model_source == ("per-run" if codex_model else "env")
+    recorded = model_config.recorded_choice("codex")
+    assert recorded is not None
+    assert recorded["model"] == "gpt-6.2-sol"
+
+
+@pytest.mark.asyncio
+async def test_brainstorm_codex_override_keeps_custom_saved_model_between_calls(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quorum import model_config
+    from quorum_mcp import server
+
+    path = tmp_path / "models.toml"
+    model_config.record_choice(
+        "codex", {"model": "saved-custom-model", "effort": "high"}, path
+    )
+    monkeypatch.setattr(model_config, "CONFIG_PATH", path)
+    monkeypatch.delenv("CODE_QUORUM_CODEX_MODEL", raising=False)
+    captured = []
+
+    async def fake_run_mode(**kwargs):
+        [seat] = kwargs["agents"]
+        captured.append((seat.model, seat.model_source, seat.effort))
+        return [[]]
+
+    monkeypatch.setattr(server, "run_mode", fake_run_mode)
+    for override in (None, "gpt-6.2-astra", None):
+        out = await server.q_brainstorm_start(
+            topic="Portable ideas",
+            cwd=str(tmp_path),
+            host="claude",
+            agents=["codex"],
+            codex_model=override,
+        )
+        await server.q_await(out["job_id"])
+    assert captured == [
+        ("saved-custom-model", "recorded", "high"),
+        ("gpt-6.2-astra", "per-run", "high"),
+        ("saved-custom-model", "recorded", "high"),
+    ]
+    recorded = model_config.recorded_choice("codex")
+    assert recorded is not None
+    assert recorded["model"] == "saved-custom-model"

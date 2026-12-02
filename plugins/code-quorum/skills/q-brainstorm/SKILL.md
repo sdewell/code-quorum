@@ -114,6 +114,8 @@ Call `mcp__plugin_code-quorum_quorum__q_brainstorm_start` (Claude Code) or
 - `topic`: the topic text
 - `cwd`: the absolute path of the project working directory
 - `host`: the current host selected above
+- `codex_model`: omit unless the user explicitly requests a Codex model.
+  Ordinary brainstorm uses the configured Codex selection in every round.
 - `roles`: omit for a non-extended run so the global defaults apply. Under
   `--extended`, the first call is the forward-but-structured pass: on Claude
   Code pass `["visionary:codex", "pioneer:gemini", "architect:opencode"]`; on

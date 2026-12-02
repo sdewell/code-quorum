@@ -1,11 +1,12 @@
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from quorum import cli as cli_mod
-from quorum.agents.base import AgentResult
+from quorum.agents.base import Agent, AgentResult
 from quorum.cli import app
 from quorum.orchestration import read_plan_file
 
@@ -585,6 +586,45 @@ def test_q_review_reports_bad_scope_without_traceback(monkeypatch, tmp_path) -> 
     assert "Traceback" not in result.output
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_q_review_handoff_outcomes_from_real_council(monkeypatch, tmp_path, mixed):
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "init", "-q", str(tmp_path)],
+        check=True,
+    )
+    handoff = "# Handoff: pending review\n\nSubstantive review has not started."
+
+    class ReviewAgent(Agent):
+        def __init__(self, name: str, output: str) -> None:
+            self.name = name
+            self.output = output
+            self.calls = 0
+
+        async def run(self, prompt: str, cwd: str) -> AgentResult:
+            self.calls += 1
+            return AgentResult(agent=self.name, output=self.output)
+
+    incomplete = ReviewAgent("codex", handoff)
+    agents = [incomplete]
+    if mixed:
+        agents.append(ReviewAgent("peer", "No findings."))
+    monkeypatch.setattr(cli_mod, "select_agents", lambda *a, **kw: (agents, []))
+
+    result = runner.invoke(
+        app, ["q-review", "all", "--no-context", "--cwd", str(tmp_path)]
+    )
+
+    assert result.exit_code == (0 if mixed else 1), result.output
+    assert "⚠ incomplete review in round 1" in result.output
+    assert handoff in result.output
+    assert incomplete.calls == 1
+    if mixed:
+        assert "(peer) ✓" in result.output
+        assert "No findings." in result.output
+    else:
+        assert "✓" not in result.output
+
+
 def test_q_review_empty_diff_short_circuits(monkeypatch) -> None:
     import quorum.cli as cli
 
@@ -841,6 +881,38 @@ def test_q_plan_gemini_model_flag_reaches_seat(monkeypatch) -> None:
     assert seat.model == "claude-opus-4-6-thinking"
 
 
+def test_q_brainstorm_claude_model_flag_reaches_seat(monkeypatch) -> None:
+    import quorum.cli as cli
+    from quorum.agents.base import AgentResult
+
+    captured: dict[str, list] = {}
+
+    async def fake_run_mode(**kw):
+        captured["agents"] = kw["agents"]
+        return [[AgentResult(agent="claude", output="x", returncode=0)]]
+
+    monkeypatch.setattr(cli, "run_mode", fake_run_mode)
+    result = runner.invoke(
+        app,
+        [
+            "q-brainstorm",
+            "some topic",
+            "--host",
+            "codex",
+            "--agent",
+            "claude",
+            "--claude-model",
+            "claude-fable-5-2",
+            "--no-context",
+            "--no-research",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    [seat] = captured["agents"]
+    assert seat.model == "claude-fable-5-2"
+    assert seat.model_source == "per-run"
+
+
 def test_q_plan_all_disabled_default_roster_exits_nonzero(monkeypatch) -> None:
     """If every default-roster seat is disabled, the run must fail with a
     nonzero exit and name the disabled seats. It must not print blank output
@@ -993,3 +1065,35 @@ def test_pinned_review_surfaces_read_prepared_files_and_host_scope(
     assert len(seen) == 2
     assert all(not tree.exists() and not artifact.exists() for tree, artifact in seen)
     assert git(repo, "rev-parse", "HEAD").strip() == base
+
+
+def test_brainstorm_codex_model_flag_selects_astra_without_changing_default(
+    monkeypatch,
+) -> None:
+    import quorum.cli as cli
+    from quorum.agents.base import AgentResult
+
+    seen = []
+
+    async def fake_run_mode(**kwargs):
+        [seat] = kwargs["agents"]
+        seen.append(seat.model)
+        return [[AgentResult(agent="codex", output="An idea", returncode=0)]]
+
+    monkeypatch.setattr(cli, "run_mode", fake_run_mode)
+    monkeypatch.setenv("CODE_QUORUM_CODEX_MODEL", "gpt-6.2-sol")
+    common = [
+        "q-brainstorm",
+        "A topic",
+        "--host",
+        "claude",
+        "--agent",
+        "codex",
+        "--no-research",
+        "--no-context",
+    ]
+    explicit = runner.invoke(app, common + ["--codex-model", "gpt-6.2-astra"])
+    assert explicit.exit_code == 0, explicit.output
+    ordinary = runner.invoke(app, common)
+    assert ordinary.exit_code == 0, ordinary.output
+    assert seen == ["gpt-6.2-astra", "gpt-6.2-sol"]

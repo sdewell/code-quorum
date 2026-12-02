@@ -51,17 +51,21 @@ logger = logging.getLogger(__name__)
 # same model. agy accepts either form; it just resolves them differently.
 #
 # The effort tier is part of the name ("(High)" / -high), so model and reasoning
-# budget are chosen together. The council uses Gemini 4 Argon High -- the
-# strongest Gemini the AI Pro plan unlocks on agy 1.4.5. That release dropped
-# the previous default, Gemini 3.1 Pro (High), from `agy models` (observed
-# 2026-10-22: every seat run exited 1 with "invalid model selection"). Pro-tier
-# spends quota faster than Flash across a multi-round, multi-seat council, so
-# dial back per run with CODE_QUORUM_GEMINI_MODEL="gemini-4-hydrogen-medium"
-# (S moved the documented quota-saver from Flash to Hydrogen on 2026-11-16; the
-# live verifier proves its routing, see AGY_EXPECTED_BACKEND_LABEL) or
-# per-instance via GeminiCliAgent(model=...).
-DEFAULT_MODEL = "Gemini 4 Argon (High)"
-DEFAULT_MODEL_CATALOG_SLUG = "gemini-4-argon-high"
+# budget are chosen together. The council defaults to Gemini 4 Carbon (High) --
+# one tier below frontier Neon on agy 1.5.22, which dropped the previous default
+# Gemini 4 Argon (High) from `agy models` (observed 2026-12-02; 1.4.5 had
+# earlier dropped Gemini 3.1 Pro (High)). Carbon High spends quota faster than
+# Hydrogen across a multi-round, multi-seat council, so dial back per run with
+# CODE_QUORUM_GEMINI_MODEL="gemini-4-hydrogen-medium" (S moved the documented
+# quota-saver from Flash to Hydrogen on 2026-11-16; the live verifier proves its
+# routing, see AGY_EXPECTED_BACKEND_LABEL) or per-instance via
+# GeminiCliAgent(model=...).
+DEFAULT_MODEL = "Gemini 4 Carbon (High)"
+DEFAULT_MODEL_CATALOG_SLUG = "gemini-4-carbon-high"
+# High-performance model pinned by the q-skystorm skill via per-run
+# `gemini_model` (other workflows stay on Carbon High or the recorded choice).
+SKYSTORM_MODEL = "Gemini 4 Neon (High)"
+SKYSTORM_MODEL_CATALOG_SLUG = "gemini-4-neon-high"
 
 # Pinning only the seat default would leave every OTHER way in on the bug, and
 # those are the likely ways in: `agy models` prints slugs, so a caller reaching
@@ -77,11 +81,12 @@ DEFAULT_MODEL_CATALOG_SLUG = "gemini-4-argon-high"
 # name beats this map quietly turning it into some other model.
 # The slug that mis-routed on 2026-07-29, gemini-3.1-pro-high, left agy's
 # catalog on 1.4.5 and is NOT aliased: agy now rejects it by name, which is the
-# loud failure a stale shell profile should get. The current Pro-tier slug
-# routes correctly (probed 2026-10-22 on 1.4.5) and is aliased only so both
-# forms of the default stay one model.
+# loud failure a stale shell profile should get. The current default slug is
+# aliased so both forms of the default stay one model and are live-proven by
+# the routing canary.
 MODEL_ROUTING_ALIASES = {
     DEFAULT_MODEL_CATALOG_SLUG: DEFAULT_MODEL,
+    SKYSTORM_MODEL_CATALOG_SLUG: SKYSTORM_MODEL,
     "gemini-4-hydrogen-medium": "Gemini 4 Hydrogen (Medium)",
 }
 
@@ -107,10 +112,11 @@ AGY_PRIVATE_HOME_PREFIX = "code-quorum-agy-home-"
 # macOS finds the default keychain under $HOME, so a private home links to it.
 LOGIN_KEYCHAIN = Path.home() / "Library" / "Keychains" / "login.keychain-db"
 _AGY_TOKEN_NAME = "antigravity-oauth-token"
-# What agy needs to sign in and start (verified live on 1.2.10 with HOME moved
-# to a folder holding only these plus ~/.gemini/config). Everything else in
-# the shared tree -- conversations, brain, history.jsonl, summaries -- is other
-# runs' data and never enters a private home.
+# What agy needs to sign in and start in a private home (login token and
+# installation id, plus the seat's generated settings.json and agent.md).
+# Everything else in the shared ~/.gemini tree -- conversations, brain,
+# history.jsonl, summaries, and personal ~/.gemini/config hooks, skills,
+# MCP configs, and projects -- never enters a private home.
 _AGY_SEED_FILES = (_AGY_TOKEN_NAME, "installation_id")
 
 # agy 1.5.3 makes list_dir, grep_search and find_by_name inert even in custom
@@ -324,7 +330,11 @@ def build_seat_settings() -> dict:
 # 1.5.14 verified 2026-11-22: all 18 live checks passed (324.98s) with the seat
 # generating a clean read-only settings.json per run in its private HOME and
 # leaving global ~/.gemini/antigravity-cli/settings.json untouched.
-SEAT_VERIFIED_AGY_VERSION = "1.5.14"
+# 1.5.22 verified 2026-12-02: all 19 live checks passed (824.99s) with
+# DEFAULT_MODEL moved from dropped Argon to Gemini 4 Carbon (High), SKYSTORM_MODEL
+# Gemini 4 Neon (High) added to catalog and routing canaries, and private HOME
+# staging only agent.md and default-cli-project.json (never copying ~/.gemini/config).
+SEAT_VERIFIED_AGY_VERSION = "1.5.22"
 
 
 def _sbpl(path: str | Path) -> str:
@@ -369,12 +379,14 @@ class _PrivateAgyHome:
 
 
 def _stage_private_agy_home() -> _PrivateAgyHome:
-    """Create a private agy HOME seeded with only the login and config.
+    """Create a private agy HOME seeded with only the login and seat config.
 
     agy keeps every conversation, its prompt history and its summaries under
     ~/.gemini/antigravity-cli and reads its own conversation back from there,
     so no path rule can hide other runs' data from a seat (abrbandi,
-    2026-09-24). A run with its own HOME has no other runs' data to read."""
+    2026-09-24). A run with its own HOME has no other runs' data to read, and
+    never copies the user's personal ~/.gemini/config (hooks, skills, MCP
+    servers, or projects)."""
     source = AGY_GEMINI_DIR
     root = Path(tempfile.mkdtemp(prefix=AGY_PRIVATE_HOME_PREFIX)).resolve()
     try:
@@ -402,25 +414,28 @@ def _stage_private_agy_home() -> _PrivateAgyHome:
         (state / "settings.json").write_text(
             json.dumps(build_seat_settings()), encoding="utf-8"
         )
-        if (source / "config").is_dir():
-            shutil.copytree(
-                source / "config", root / ".gemini" / "config", symlinks=True
-            )
-        # Our agent definition replaces anything of the same name the copied
-        # config carried (a stale or hand-edited one, or a symlink that would
-        # otherwise send this write outside the private home). The copy keeps
-        # symlinks as symlinks, so a linked agents/ folder is replaced too:
-        # this write runs in the host process, before any seatbelt, and must
-        # not land in the user's real config.
-        agents_dir = root / ".gemini" / "config" / "agents"
-        agent_dir = agents_dir / AGY_SEAT_AGENT_NAME
-        for entry in (agents_dir, agent_dir):
-            if entry.is_symlink() or entry.is_file():
-                entry.unlink()
-        if agent_dir.is_dir():
-            shutil.rmtree(agent_dir)
+        # Stage only the seat's own agent definition and a minimal default CLI
+        # project in a fresh config tree. Never copy ~/.gemini/config: it can
+        # hold user hooks (hooks.json, hooks/), personal skills (skills/,
+        # skills.json), MCP server configs, and personal projects that must not
+        # run inside or influence a sandboxed council seat. agy requires
+        # default-cli-project.json on startup when config/ is read-only under
+        # Seatbelt, or it fails trying to mkdir config/projects.
+        agent_dir = root / ".gemini" / "config" / "agents" / AGY_SEAT_AGENT_NAME
         agent_dir.mkdir(parents=True)
         (agent_dir / "agent.md").write_text(seat_agent_definition(), encoding="utf-8")
+        projects_dir = root / ".gemini" / "config" / "projects"
+        projects_dir.mkdir(parents=True)
+        (projects_dir / "default-cli-project.json").write_text(
+            json.dumps(
+                {
+                    "id": "default-cli-project",
+                    "name": "CLI Project",
+                    "projectResources": {},
+                }
+            ),
+            encoding="utf-8",
+        )
         # Without a keychain under HOME, agy's token save makes macOS show a
         # "Keychain Not Found" dialog that offers "Reset To Defaults" (S,
         # 2026-10-01). The link adds no access: the profile already allows
@@ -911,7 +926,7 @@ def verify_seat_settings(data: object) -> str | None:
 
 
 def check_private_agy_home() -> str | None:
-    """Stage a real private agy home, verify its settings and agent, and clean up."""
+    """Stage a private agy home, verify its settings and clean config, then clean up."""
     private: _PrivateAgyHome | None = None
     try:
         private = _stage_private_agy_home()
@@ -920,16 +935,30 @@ def check_private_agy_home() -> str | None:
         err = verify_seat_settings(loaded)
         if err is not None:
             return err
-        agent_md = (
-            private.root
-            / ".gemini"
-            / "config"
-            / "agents"
-            / AGY_SEAT_AGENT_NAME
-            / "agent.md"
-        )
+        config_dir = private.root / ".gemini" / "config"
+        config_entries = {entry.name for entry in config_dir.iterdir()}
+        if config_entries != {"agents", "projects"}:
+            extra = sorted(config_entries - {"agents", "projects"})
+            missing = sorted({"agents", "projects"} - config_entries)
+            return (
+                "staged agy config tree is not clean "
+                f"(unexpected={extra}, missing={missing})."
+            )
+        agent_md = config_dir / "agents" / AGY_SEAT_AGENT_NAME / "agent.md"
         if not agent_md.is_file():
             return f"staged agy seat agent definition missing at {agent_md}."
+        project_path = config_dir / "projects" / "default-cli-project.json"
+        if not project_path.is_file():
+            return f"staged agy default project missing at {project_path}."
+        project_data = json.loads(project_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(project_data, dict)
+            or project_data.get("id") != "default-cli-project"
+        ):
+            return (
+                "staged agy default project is invalid at "
+                f"{project_path}: expected id 'default-cli-project'."
+            )
     except (OSError, ValueError) as exc:
         return f"could not verify private agy home: {exc}"
     finally:
@@ -1121,14 +1150,16 @@ QUOTA_REFLEX_OUTPUT_PREFIX = "[quota reflex:"
 # be called safe. Hydrogen tracks the current Medium choice; changing it requires
 # rerunning the live verifier before advancing SEAT_VERIFIED_AGY_VERSION.
 # COVERAGE BOUNDARY, stated so the next person does not have to infer it: this
-# dict is exactly the models whose routing is PROVEN: the primary, the documented
-# Hydrogen override, and the automatic quota fallback. Every other configurable
-# model is UNPROVEN -- membership can show that agy accepts it, but only this live
-# canary detects a silent substitution. Adding an entry costs a real AI Pro turn
-# on every version-verification run, so the line stops at the shipped/documented
-# surface rather than covering the whole catalog.
+# dict is exactly the models whose routing is PROVEN: the primary default, the
+# skystorm model, the documented Hydrogen override, and the automatic quota
+# fallback. Every other configurable model is UNPROVEN -- membership can show
+# that agy accepts it, but only this live canary detects a silent substitution.
+# Adding an entry costs a real AI Pro turn on every version-verification run, so
+# the line stops at the shipped/documented surface rather than covering the
+# whole catalog.
 AGY_EXPECTED_BACKEND_LABEL = {
-    DEFAULT_MODEL: "Gemini 4 Argon (High)",
+    DEFAULT_MODEL: "Gemini 4 Carbon (High)",
+    SKYSTORM_MODEL: "Gemini 4 Neon (High)",
     "Gemini 4 Hydrogen (Medium)": "Gemini 4 Hydrogen (Medium)",
     AGY_QUOTA_FALLBACK_MODEL: "Claude Opus 5.5 (High)",
 }

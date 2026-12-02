@@ -35,7 +35,8 @@ steps below. It uses the `mcp__quorum_codex__*` tools and passes `host: "codex"`
 
 When running in Claude Code, continue below. Use the
 `mcp__plugin_code-quorum_quorum__*` tools and pass `host: "claude"` on every
-council start.
+council start. When Claude Code hosts, the Claude participant is the session
+itself, so its model is the session's model.
 
 If either required MCP tool is absent from the current task's tool registry,
 stop and report that the plugin MCP server did not load. Do not substitute the
@@ -159,6 +160,13 @@ Call `mcp__plugin_code-quorum_quorum__q_brainstorm_start` with:
 - `cwd`: the absolute project working directory
 - `host`: `"claude"`
 - `agents`: `["codex", "opencode", "gemini"]`
+- `codex_model`: `"gpt-6.2-astra"` for this skystorm call, including under
+  `--no-research`; the saved Codex model and reasoning effort still apply to
+  other workflows.
+- `gemini_model`: `"Gemini 4 Neon (High)"` for this skystorm call, including
+  under `--no-research`; every other workflow resolves the Gemini model as
+  usual: `CODE_QUORUM_GEMINI_MODEL`, then the recorded choice, then the shipped
+  default (`Gemini 4 Carbon (High)`).
 - `roles`: `["visionary:codex", "visionary:opencode", "pioneer:gemini"]`
 - `skip_disabled`: `true` — unless the user explicitly asked for a seat, so a
   seat they marked disabled in `quorum setup-models` is left out instead of
@@ -218,6 +226,7 @@ own channel instead: pass the digest via `research` below. Then call
 - `cwd`: the same working directory
 - `host`: `"claude"`
 - `agents`: `["codex"]`
+- `codex_model`: `"gpt-6.2-astra"`, including under `--no-research`.
 - `roles`: `["analyst:codex"]`
 - `prior_ideas`: the assembled pool
 - `research`: the same pivot digest seeded in Step 3, verbatim (omit under
