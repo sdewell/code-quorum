@@ -181,22 +181,27 @@ def _agents_with_artifact(agents: list[Agent], artifact_dir: Path) -> list[Agent
 
 
 def _review_diff(prepared: material.ReviewMaterial) -> str:
-    notice = (
+    header = (
         "[PINNED REVIEW MATERIAL]\n"
         f"Reviewed head: {prepared.target.head}\n"
         f"Reviewed files: {prepared.worktree}\n"
         f"Full diff artifact: {prepared.diff_path}\n"
-        "The files and diff are from the same pinned commits. Read the artifact "
-        "for the exact change, including deletions and renamed paths.\n\n"
     )
     if prepared.diff_path.stat().st_size > REVIEW_DIFF_MAX_BYTES:
-        return notice + (
+        return header + (
+            "The files and diff are from the same pinned commits. Read the "
+            "artifact for the exact change, including deletions and renamed "
+            "paths.\n\n"
             "[DIFF TOO LARGE — TRUNCATED]\n"
             f"The full diff exceeds {REVIEW_DIFF_MAX_BYTES} bytes. "
             "Open the full diff artifact named above; no patch lines are omitted "
             "from that file.\n"
         )
-    return notice + prepared.diff_path.read_text(encoding="utf-8", errors="replace")
+    return (
+        header + "The files and diff are from the same pinned commits. The complete "
+        "diff is inlined below (also saved at the artifact path above).\n\n"
+        + prepared.diff_path.read_text(encoding="utf-8", errors="replace")
+    )
 
 
 async def run_pinned_review(
@@ -206,18 +211,19 @@ async def run_pinned_review(
     agents: list[Agent],
     scope_text: str,
     location: Path | None = None,
+    job_id: str | None = None,
     **run_mode_kwargs: Any,
 ) -> list[list[AgentResult]] | None:
     """Own prepared files through every round; return None for an empty diff."""
     repo = cwd.resolve()
     parent = location or Path(tempfile.gettempdir()) / "code-quorum-reviews"
-    job_id = uuid.uuid4().hex
+    review_job_id = job_id if job_id is not None else uuid.uuid4().hex
     await material.reclaim_stale(repo, lease_seconds=LEASE_SECONDS)
     prepared = None
-    heartbeat = asyncio.create_task(_refresh_lease(repo, f"cq-{job_id}"))
+    heartbeat = asyncio.create_task(_refresh_lease(repo, f"cq-{review_job_id}"))
     try:
         prepared = await material.prepare(
-            repo, request.pinned, job_id=job_id, location=parent
+            repo, request.pinned, job_id=review_job_id, location=parent
         )
         if prepared.diff_path.stat().st_size == 0:
             return None

@@ -522,6 +522,27 @@ async def test_reclaim_stale_by_expired_lease_and_touch_lease(tmp_path: Path) ->
     assert not material.worktree.parent.exists()
 
 
+async def test_prepare_refuses_colliding_registration_without_deleting_it(
+    tmp_path: Path,
+) -> None:
+    repo, base, head = simple_repo(tmp_path)
+    existing = tmp_path / "other" / "cq-collide"
+    git(repo, "worktree", "add", "-q", "--detach", str(existing), base)
+    assert registrations(repo) == ["cq-collide"]
+
+    with pytest.raises(rm.MaterialError, match="already exists"):
+        await rm.prepare(
+            repo,
+            target(base, head),
+            job_id="collide",
+            location=tmp_path / "prepared",
+        )
+
+    assert registrations(repo) == ["cq-collide"]
+    assert existing.is_dir()
+    assert not (tmp_path / "prepared" / "collide").exists()
+
+
 # ---- pinning --------------------------------------------------------------
 
 

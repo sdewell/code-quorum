@@ -1114,3 +1114,55 @@ async def test_brainstorm_codex_override_keeps_custom_saved_model_between_calls(
     recorded = model_config.recorded_choice("codex")
     assert recorded is not None
     assert recorded["model"] == "saved-custom-model"
+
+
+@pytest.mark.asyncio
+async def test_q_review_start_pinned_target_shares_job_id_with_worktree(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quorum.review import ReviewTarget
+    from quorum.review_material import PinnedTarget
+    from quorum_mcp import server
+
+    pinned = ReviewTarget(
+        pinned=PinnedTarget(kind="two_dot", base="a" * 40, head="b" * 40),
+        subject="range review a..b",
+    )
+    seen_job_ids: list[str | None] = []
+
+    async def fake_pin(target: str, cwd):
+        return pinned
+
+    async def fake_run_pinned(request, **kwargs):
+        seen_job_ids.append(kwargs.get("job_id"))
+        return None
+
+    monkeypatch.setattr(server, "pin_review_target", fake_pin)
+    monkeypatch.setattr(server, "run_pinned_review", fake_run_pinned)
+
+    out = await server.q_review_start(
+        target="a..b", cwd=str(tmp_path), agents=["codex"]
+    )
+    await server.q_await(out["job_id"])
+    assert seen_job_ids == [out["job_id"]]
+
+
+@pytest.mark.asyncio
+async def test_await_job_does_not_evict_replacement_entry() -> None:
+    gate = asyncio.Event()
+
+    async def slow() -> str:
+        await gate.wait()
+        return "old"
+
+    old_id = await jobs.start_job(slow())
+    waiter = asyncio.create_task(jobs.await_job(old_id))
+    await asyncio.sleep(0)
+    # Simulate an external pop (e.g., reaper) and a replacement entry under the
+    # same slot before the old waiter's finally block executes.
+    jobs._jobs.pop(old_id)
+    replacement_task = asyncio.create_task(asyncio.sleep(0, result="new"))
+    jobs._jobs[old_id] = jobs._Job(task=replacement_task, created_at=0.0)
+    gate.set()
+    assert await waiter == "old"
+    assert await jobs.await_job(old_id) == "new"

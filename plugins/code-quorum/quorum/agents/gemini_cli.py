@@ -164,9 +164,14 @@ def seat_agent_definition() -> str:
         "For discovery use /usr/bin/find . -type f; for content search use "
         "/usr/bin/grep -R -n PATTERN . . No file writes, network, other "
         "executables, browser or subagent tools are available.\n"
-        "Budget your reading: open the files the task names and their direct "
-        "callers or callees, then write your answer. Do not survey the whole "
-        "tree; an answer that runs out of time is worth nothing.\n"
+        "Budget your reading: when a diff or plan is supplied, start from it "
+        "and do not re-read newly added files already shown in full there. "
+        "Limit exploration to a small set of targeted reads (typically 5-8) of "
+        "direct callers, callees, or referenced files needed to verify concrete "
+        "claims, then stop calling tools and write your answer. Never attempt "
+        "test suites, builds, python, or git commands (recommend exact repro "
+        "commands instead), and do not survey unrelated docs, git logs, or the "
+        "whole tree; an answer that runs out of time is worth nothing.\n"
     )
 
 
@@ -334,7 +339,7 @@ def build_seat_settings() -> dict:
 # DEFAULT_MODEL moved from dropped Argon to Gemini 4 Carbon (High), SKYSTORM_MODEL
 # Gemini 4 Neon (High) added to catalog and routing canaries, and private HOME
 # staging only agent.md and default-cli-project.json (never copying ~/.gemini/config).
-SEAT_VERIFIED_AGY_VERSION = "1.5.22"
+SEAT_VERIFIED_AGY_VERSION = "1.5.25"
 
 
 def _sbpl(path: str | Path) -> str:
@@ -1232,12 +1237,17 @@ def _log_shows_quota_exhaustion(run_log: Path) -> bool:
     return any(marker in text for marker in AGY_QUOTA_LOG_MARKERS)
 
 
-# agy ends a --print run at its --print-timeout with exit 0 and NO stdout, so
-# the seat saw only "no answer (clean exit, empty output)" and the council
-# header said "returned nothing" -- the shape three gbac reviews wore on
-# 2026-10-21/22 while agy's own log said what happened. The log line is the
-# evidence, so the seat reads it back and reports a timeout, quoting it.
+# agy <= 1.5.24 ends a --print run at its --print-timeout with exit 0 and NO
+# stdout, so the seat saw only "no answer (clean exit, empty output)" and the
+# council header said "returned nothing" -- the shape three gbac reviews wore on
+# 2026-10-21/22 while agy's own log said what happened. agy 1.5.25 changed
+# --print-timeout to exit 3 with structured DEADLINE_EXCEEDED / print_timeout
+# stderr (and still writes the poll.go log line). Checking both the log line
+# and stderr classifies every version's print timeout as GEMINI_CLI_TIMEOUT_RC.
 _AGY_PRINT_TIMEOUT_MARKER = "Print mode: print timeout after"
+_AGY_PRINT_TIMEOUT_EXIT_RC = 3
+_AGY_ERROR_PREFIX = "AGY_ERROR:"
+_AGY_STDERR_PRINT_TIMEOUT_PREFIX = "[agy] print timeout after"
 
 
 def _log_print_timeout_line(run_log: Path) -> str | None:
@@ -1251,6 +1261,27 @@ def _log_print_timeout_line(run_log: Path) -> str | None:
         if _AGY_PRINT_TIMEOUT_MARKER in line:
             return line.strip()
     return None
+
+
+def _stderr_shows_print_timeout(stderr: str) -> bool:
+    """True when agy 1.5.25+ reports a --print-timeout exit on stderr."""
+    for raw in stderr.splitlines():
+        line = raw.strip()
+        if line.startswith(_AGY_ERROR_PREFIX):
+            payload = line[len(_AGY_ERROR_PREFIX) :].strip()
+            try:
+                data = json.loads(payload)
+            except ValueError:
+                continue
+            if (
+                isinstance(data, dict)
+                and data.get("status") == "DEADLINE_EXCEEDED"
+                and data.get("reason") == "print_timeout"
+            ):
+                return True
+        elif line.startswith(_AGY_STDERR_PRINT_TIMEOUT_PREFIX):
+            return True
+    return False
 
 
 def _log_shows_auth_refresh_transport_failure(run_log: Path) -> bool:
@@ -1499,17 +1530,20 @@ def _is_transient_startup_crash(result: AgentResult, attempt_s: float) -> bool:
 COUNCIL_CLI_PREAMBLE = (
     "You are a council member running non-interactively via the Antigravity CLI. "
     "Use view_file and run_command with /bin/ls, /usr/bin/find or /usr/bin/grep "
-    "to open "
-    "any repository file the prompt refers to before answering. You are read-only: "
-    "commands cannot write files or use the network; only the read executables "
-    "listed in your agent instructions may run. Prefer the context already "
-    "supplied and any research "
-    "digest in the prompt over live web search; if you do search the web, query "
-    "conceptually -- how others have approached this problem -- and never paste "
-    "repository code into a search. No one can answer follow-up questions, so "
-    "state any assumption explicitly and give your best substantive answer -- do "
-    "not ask clarifying questions. Respond in plain text or markdown and always "
-    "finish by writing your full answer."
+    "to inspect repository files as needed to verify claims; when a diff or plan "
+    "is already supplied in the prompt, start from it, do not re-read newly added "
+    "files shown there in full, and limit yourself to a small set of targeted "
+    "reads (typically 5-8) of direct callers, callees, or referenced files before "
+    "writing your full answer. You are read-only: commands cannot write files or "
+    "use the network, and only the read executables listed in your agent "
+    "instructions may run -- never attempt test suites, builds, python, or git "
+    "commands (recommend exact repro commands instead). Prefer the context "
+    "already supplied and any research digest in the prompt over live web search; "
+    "if you do search the web, query conceptually -- how others have approached "
+    "this problem -- and never paste repository code into a search. No one can "
+    "answer follow-up questions, so state any assumption explicitly and give your "
+    "best substantive answer -- do not ask clarifying questions. Respond in plain "
+    "text or markdown and always finish by writing your full answer."
 )
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -2228,28 +2262,6 @@ class GeminiCliAgent(Agent):
                     result.error = append_recorded_source_hint(
                         result.error, asked_model, self.model_source
                     )
-            if result.returncode == GEMINI_CLI_NO_OUTPUT_RC and active_log is not None:
-                timeout_line = await asyncio.to_thread(
-                    _log_print_timeout_line, active_log
-                )
-                if timeout_line is not None:
-                    # Not "returned nothing": agy cut the turn off at its own
-                    # --print-timeout and printed no answer. Same rc as the
-                    # inner backstop, so the header reads timeout either way.
-                    result = AgentResult(
-                        agent=self.name,
-                        output="",
-                        error=(
-                            "agy stopped at its --print-timeout "
-                            f"({int(self.print_timeout)}s) with the model turn "
-                            "still in progress and printed no answer. agy's log: "
-                            f"{timeout_line}"
-                        ),
-                        returncode=GEMINI_CLI_TIMEOUT_RC,
-                        duration_s=result.duration_s,
-                        model=result.model,
-                        unavailable_reason="timeout",
-                    )
             if result.returncode != 0:
                 quota_exhausted = bool(
                     _should_surface_quota_evidence(result)
@@ -2365,6 +2377,37 @@ class GeminiCliAgent(Agent):
         output = _ANSI_RE.sub("", stdout_b.decode("utf-8", errors="replace")).strip()
         stderr = _ANSI_RE.sub("", stderr_b.decode("utf-8", errors="replace")).strip()
         rc = proc.returncode or 0
+
+        # Classify agy's own --print-timeout at the subprocess boundary, ahead
+        # of the free-text auth heuristic and generic rc mapping, so OAuth
+        # warning noise on stderr cannot mask a timeout and quota-reflex can
+        # wrap a fallback timeout cleanly without losing primary context.
+        if (rc == 0 and not output) or rc == _AGY_PRINT_TIMEOUT_EXIT_RC:
+            timeout_line = (
+                await asyncio.to_thread(_log_print_timeout_line, Path(log_file))
+                if log_file is not None
+                else None
+            )
+            if timeout_line is not None or (
+                rc == _AGY_PRINT_TIMEOUT_EXIT_RC and _stderr_shows_print_timeout(stderr)
+            ):
+                detail = (
+                    f"agy's log: {timeout_line}"
+                    if timeout_line is not None
+                    else f"agy stderr: {stderr}"
+                )
+                return AgentResult(
+                    agent=self.name,
+                    output="",
+                    error=(
+                        "agy stopped at its --print-timeout "
+                        f"({int(self.print_timeout)}s) with the model turn "
+                        f"still in progress and printed no complete answer. {detail}"
+                    ),
+                    returncode=GEMINI_CLI_TIMEOUT_RC,
+                    duration_s=duration,
+                    unavailable_reason="timeout",
+                )
 
         if rc != 0 and _looks_like_auth_error(stderr):
             return AgentResult(

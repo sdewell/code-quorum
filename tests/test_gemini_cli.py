@@ -1592,6 +1592,93 @@ def test_run_print_timeout_in_log_maps_to_timeout_rc(monkeypatch, tmp_path) -> N
     assert result.output == ""
 
 
+@pytest.mark.parametrize("case", ["with_log_and_oauth_noise", "structured_json_only"])
+def test_run_print_timeout_nonzero_exit_maps_to_timeout_rc_without_setup_hint(
+    monkeypatch, tmp_path, case: str
+) -> None:
+    # agy 1.5.25 changed --print-timeout from exit 0 + empty stdout to exit 3
+    # with structured DEADLINE_EXCEEDED / reason=print_timeout stderr. The seat
+    # must classify exit-3 print timeouts ahead of the auth-keyword heuristic,
+    # parse AGY_ERROR JSON with arbitrary whitespace, and never attach a
+    # misleading `quorum setup-models` hint on a recorded model.
+    if case == "with_log_and_oauth_noise":
+        stderr = (
+            b"Warning: OAuth token refresh was slow\n"
+            b"[agy] print timeout after 13m0s with turn in progress; "
+            b"returning partial output\n"
+            b'AGY_ERROR: {"short_error":"print timeout after 13m0s",'
+            b'"status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}\n'
+        )
+        timeout_line = (
+            "W1205 13:54:10.127296       1 poll.go:182] Print mode: print timeout "
+            "after 13m0s with turn in progress after 29534 polls (printed=77)"
+        )
+
+        def _next() -> Path:
+            p = tmp_path / "run-1.log"
+            p.write_text(
+                _routing_line(gc.DEFAULT_MODEL) + timeout_line + "\n", encoding="utf-8"
+            )
+            return p
+
+        monkeypatch.setattr(gc, "_new_run_log_path", _next)
+    else:
+        stderr = (
+            b'AGY_ERROR: {"status":"DEADLINE_EXCEEDED", "reason" : "print_timeout"}\n'
+        )
+
+        def _no_log() -> Path:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(gc, "_new_run_log_path", _no_log)
+
+    _patch_run_seams_sequenced(monkeypatch, [(3, b"partial prose", stderr)], tmp_path)
+
+    result = asyncio.run(
+        gc.GeminiCliAgent(print_timeout=780.0, model_source="recorded").run(
+            "x", cwd="/r"
+        )
+    )
+
+    assert result.returncode == gc.GEMINI_CLI_TIMEOUT_RC
+    assert result.unavailable_reason == "timeout"
+    assert result.output == ""
+    assert "780s" in result.error
+    assert "quorum setup-models" not in result.error
+    if case == "with_log_and_oauth_noise":
+        assert "turn in progress" in result.error
+    else:
+        assert "print_timeout" in result.error
+
+
+def test_run_quota_reflex_fallback_print_timeout_preserves_quota_context(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr(gc, "AGY_STARTUP_CRASH_WINDOW_S", 0.0)
+    timeout_stderr = (
+        b'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout"}\n'
+    )
+    _patch_run_seams_sequenced(
+        monkeypatch,
+        [(1, b"", AGY_CRASH_STDERR), (3, b"", timeout_stderr)],
+        tmp_path,
+    )
+    _patch_run_logs(
+        monkeypatch,
+        tmp_path,
+        quota_attempts={1},
+        labels=[gc.DEFAULT_MODEL, gc.AGY_QUOTA_FALLBACK_MODEL],
+    )
+    result = asyncio.run(gc.GeminiCliAgent(print_timeout=780.0).run("x", cwd="/r"))
+    assert result.returncode == gc.GEMINI_CLI_TIMEOUT_RC
+    assert result.model == gc.AGY_QUOTA_FALLBACK_MODEL
+    assert result.unavailable_reason == "usage limit"
+    assert gc.DEFAULT_MODEL in result.error
+    assert gc.AGY_QUOTA_FALLBACK_MODEL in result.error
+    assert "quota exhaustion" in result.error
+    assert "780s" in result.error
+
+
 def test_run_empty_output_without_timeout_evidence_stays_no_output(
     monkeypatch, tmp_path
 ) -> None:

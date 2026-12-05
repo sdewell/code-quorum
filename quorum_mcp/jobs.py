@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
@@ -143,19 +143,29 @@ async def _ensure_reaper() -> None:
             _reaper_task = asyncio.create_task(_reaper_loop())
 
 
-async def start_job(coro: Coroutine[Any, Any, Any]) -> str:
-    """Schedule `coro` as a background asyncio.Task and return a job_id.
+async def start_job(
+    coro_or_factory: Coroutine[Any, Any, Any]
+    | Callable[[str], Coroutine[Any, Any, Any]],
+) -> str:
+    """Schedule a coroutine (or job_id-parameterized coroutine factory) as a
+    background asyncio.Task and return a job_id.
 
-    If `_ensure_reaper()` is cancelled before the task is created, close
-    `coro` explicitly — otherwise the caller's coroutine is never
-    scheduled or closed and Python emits a 'coroutine was never awaited'
+    ID allocation stays internal to start_job(). If `_ensure_reaper()` is
+    cancelled before the task is created, an already-constructed coroutine is
+    closed explicitly so Python never emits a 'coroutine was never awaited'
     warning. After create_task, ownership passes to the asyncio loop."""
     try:
         await _ensure_reaper()
     except BaseException:
-        coro.close()
+        if isinstance(coro_or_factory, Coroutine):
+            coro_or_factory.close()
         raise
     job_id = uuid.uuid4().hex
+    coro = (
+        coro_or_factory
+        if isinstance(coro_or_factory, Coroutine)
+        else coro_or_factory(job_id)
+    )
     task = asyncio.create_task(coro)
     _jobs[job_id] = _Job(task=task, created_at=time.monotonic())
     return job_id
@@ -194,7 +204,8 @@ async def await_job(job_id: str) -> Any:
         _cancel_and_drain(job.task)
         raise
     finally:
-        _jobs.pop(job_id, None)
+        if _jobs.get(job_id) is job:
+            _jobs.pop(job_id, None)
 
 
 def active_job_count() -> int:

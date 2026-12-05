@@ -216,17 +216,20 @@ async def test_cancelling_one_review_keeps_the_other_review_readable(
         return []
 
     monkeypatch.setattr(review, "run_mode", blocked_rounds)
-    options = {
-        "cwd": repo,
-        "agents": [],
-        "scope_text": "",
-        "location": tmp_path / "prepared",
-    }
-    first = asyncio.create_task(review.run_pinned_review(request, **options))
+    prepared_dir = tmp_path / "prepared"
+    first = asyncio.create_task(
+        review.run_pinned_review(
+            request, cwd=repo, agents=[], scope_text="", location=prepared_dir
+        )
+    )
     second = None
     try:
         first_tree = await asyncio.wait_for(started.get(), 5)
-        second = asyncio.create_task(review.run_pinned_review(request, **options))
+        second = asyncio.create_task(
+            review.run_pinned_review(
+                request, cwd=repo, agents=[], scope_text="", location=prepared_dir
+            )
+        )
         second_tree = await asyncio.wait_for(started.get(), 5)
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -343,3 +346,40 @@ async def test_artifact_binding_grants_only_diff_file_to_copied_opencode_seat(
         request, cwd=repo, agents=[seat], scope_text="", location=tmp_path / "prepared"
     )
     assert seat.extra_read_files == ()
+
+
+async def test_pinned_review_uses_supplied_job_id_for_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_review_material import git, simple_repo
+
+    repo, base, head = simple_repo(tmp_path)
+    request = await review.pin_review_target(f"{base}..{head}", repo)
+    assert request is not None
+    seen: list[Path] = []
+    prompts: list[str] = []
+
+    async def inspect_worktree(**kwargs):
+        seen.append(Path(kwargs["cwd"]))
+        prompts.append(kwargs["prompt"])
+        return []
+
+    monkeypatch.setattr(review, "run_mode", inspect_worktree)
+    location = tmp_path / "prepared"
+    await review.run_pinned_review(
+        request,
+        cwd=repo,
+        agents=[],
+        scope_text="",
+        location=location,
+        job_id="4d618d8bca334e579265c75368944e4e",
+    )
+    expected = (
+        location
+        / "4d618d8bca334e579265c75368944e4e"
+        / "cq-4d618d8bca334e579265c75368944e4e"
+    ).resolve()
+    assert seen == [expected]
+    assert len(prompts) == 1
+    assert "Read the artifact" not in prompts[0]
+    assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1

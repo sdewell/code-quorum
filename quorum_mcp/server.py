@@ -413,12 +413,13 @@ async def q_review_start(
         validated_mode = validate_mode(mode)
         rounds, rotate = resolve_rounds(extended)
 
-        async def run_review_job() -> str:
+        async def run_review_job(review_job_id: str) -> str:
             results = await run_pinned_review(
                 pinned,
                 cwd=target_cwd,
                 agents=chosen,
                 scope_text=scope_text,
+                job_id=review_job_id,
                 no_context=no_context,
                 skip_gh=skip_gh,
                 rounds=rounds,
@@ -434,7 +435,7 @@ async def q_review_start(
                 + format_rounds(results)
             )
 
-        return {"job_id": await start_job(run_review_job())}
+        return {"job_id": await start_job(run_review_job)}
     diff_text, context_subject = await resolve_review_target(target, target_cwd)
     if diff_text == "":
         # Empty-diff short-circuit — uniform {"job_id"} contract: the SKILL's

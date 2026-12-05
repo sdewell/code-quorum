@@ -418,6 +418,8 @@ async def prepare(
         material.artifact_dir.mkdir()
         hooks.mkdir(exist_ok=True)
         common = await _common_dir(repo, hooks)
+        if (common / "worktrees" / registration).exists():
+            raise MaterialError(f"worktree registration already exists: {registration}")
         filters = await _filter_keys(repo, hooks)
         await _ensure_commits(repo, target, job_id, hooks)
         await _git_ok(
@@ -500,11 +502,23 @@ async def _remove_job(
     registration: str,
     job_dir: Path | None,
     hooks: Path,
+    *,
+    expected_worktree: Path | None = None,
 ) -> None:
     if job_dir is not None:
         _rmtree(job_dir)
     if common is not None and _REGISTRATION_RE.match(registration):
-        _rmtree(common / "worktrees" / registration)
+        reg_dir = common / "worktrees" / registration
+        if reg_dir.exists() and expected_worktree is not None:
+            registered = _registered_worktree(reg_dir)
+            if (
+                registered is not None
+                and registered.resolve() != expected_worktree.resolve()
+            ):
+                # Registration belongs to another worktree; never remove it or
+                # its refs when our own prepare() collided on the name.
+                return
+        _rmtree(reg_dir)
         await _delete_job_refs(repo, registration[3:], hooks)
 
 
@@ -526,7 +540,12 @@ async def cleanup(repo: Path, material: ReviewMaterial) -> None:
             _rmtree(material.worktree)
             _rmtree(material.artifact_dir)
         await _remove_job(
-            repo, common, material.registration, job_dir if owned else None, hooks
+            repo,
+            common,
+            material.registration,
+            job_dir if owned else None,
+            hooks,
+            expected_worktree=material.worktree,
         )
 
 
