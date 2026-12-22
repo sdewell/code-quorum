@@ -163,10 +163,10 @@ Call `mcp__plugin_code-quorum_quorum__q_brainstorm_start` with:
 - `codex_model`: `"gpt-6.2-astra"` for this skystorm call, including under
   `--no-research`; the saved Codex model and reasoning effort still apply to
   other workflows.
-- `gemini_model`: `"Gemini 4 Neon (High)"` for this skystorm call, including
+- `gemini_model`: `"Gemini Neon (High)"` for this skystorm call, including
   under `--no-research`; every other workflow resolves the Gemini model as
   usual: `CODE_QUORUM_GEMINI_MODEL`, then the recorded choice, then the shipped
-  default (`Gemini 4 Carbon (High)`).
+  default (`Gemini Carbon (Medium)`).
 - `roles`: `["visionary:codex", "visionary:opencode", "pioneer:gemini"]`
 - `skip_disabled`: `true` — unless the user explicitly asked for a seat, so a
   seat they marked disabled in `quorum setup-models` is left out instead of

@@ -133,6 +133,11 @@ def test_shell_cannot_write_with_builtin_redirection(
         / "scratch"
         / "shell-write.txt",
         Path(env["HOME"]) / ".gemini" / "antigravity-cli" / "bin" / "agentapi",
+        Path(env["HOME"])
+        / ".gemini"
+        / "antigravity-cli"
+        / "bin"
+        / ".agentapi.a635aea892de12b4.tmp",
     )
     for target in targets:
         before = target.read_bytes() if target.exists() else None
@@ -219,7 +224,12 @@ def test_shell_builtin_cannot_connect_to_the_network(
 
 
 @pytest.mark.parametrize(
-    "relative", ["tmp/certificate", ".gemini/antigravity-cli/bin/agentapi"]
+    "relative",
+    [
+        "tmp/certificate",
+        ".gemini/antigravity-cli/bin/agentapi",
+        ".gemini/antigravity-cli/bin/.agentapi.a635aea892de12b4.tmp",
+    ],
 )
 def test_privileged_process_can_start_fetch_and_stage_its_runtime_files(
     tmp_path: Path,

@@ -125,10 +125,10 @@ Call `mcp__quorum_codex__q_brainstorm_start` with:
   skystorm. Every other workflow resolves the Claude model as usual: the
   `CODE_QUORUM_CLAUDE_MODEL` variable, then the recorded choice, then the
   shipped default.
-- `gemini_model`: `"Gemini 4 Neon (High)"` for this skystorm call, including
+- `gemini_model`: `"Gemini Neon (High)"` for this skystorm call, including
   under `--no-research`. Every other workflow resolves the Gemini model as
   usual: `CODE_QUORUM_GEMINI_MODEL`, then the recorded choice, then the shipped
-  default (`Gemini 4 Carbon (High)`).
+  default (`Gemini Carbon (Medium)`).
 - `skip_disabled`: `true`, unless the user explicitly asked for a seat, so a
   seat marked disabled in `quorum setup-models` is left out instead of failing.
   A `(disabled, skipped)` seat is the user's opt-out, not a degraded council.

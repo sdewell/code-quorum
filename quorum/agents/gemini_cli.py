@@ -50,21 +50,22 @@ logger = logging.getLogger(__name__)
 # is what we invoke, DEFAULT_MODEL_CATALOG_SLUG is how `agy models` lists the
 # same model. agy accepts either form; it just resolves them differently.
 #
-# The effort tier is part of the name ("(High)" / -high), so model and reasoning
-# budget are chosen together. The council defaults to Gemini 4 Carbon (High) --
-# one tier below frontier Neon on agy 1.5.22, which dropped the previous default
-# Gemini 4 Argon (High) from `agy models` (observed 2026-12-02; 1.4.5 had
-# earlier dropped Gemini 3.1 Pro (High)). Carbon High spends quota faster than
-# Hydrogen across a multi-round, multi-seat council, so dial back per run with
-# CODE_QUORUM_GEMINI_MODEL="gemini-4-hydrogen-medium" (S moved the documented
-# quota-saver from Flash to Hydrogen on 2026-11-16; the live verifier proves its
-# routing, see AGY_EXPECTED_BACKEND_LABEL) or per-instance via
+# The effort tier is part of the name ("(Medium)" / -medium), so model and
+# reasoning budget are chosen together. The council defaults to Gemini Carbon
+# (Medium) -- matching S's 2026-12-21 tier choice for ordinary review latency
+# and agy 1.6.1 dropping the "4" from Carbon/Neon/Hydrogen display names
+# (1.5.22 had dropped Gemini 4 Argon (High); 1.4.5 dropped Gemini 3.1 Pro
+# (High)). Explicit Carbon High selections stay supported. Carbon spends quota
+# faster than Hydrogen across a multi-round, multi-seat council, so dial back
+# per run with CODE_QUORUM_GEMINI_MODEL="gemini-4-hydrogen-medium" (S moved the
+# documented quota-saver from Flash to Hydrogen on 2026-11-16; the live verifier
+# proves its routing, see AGY_EXPECTED_BACKEND_LABEL) or per-instance via
 # GeminiCliAgent(model=...).
-DEFAULT_MODEL = "Gemini 4 Carbon (High)"
-DEFAULT_MODEL_CATALOG_SLUG = "gemini-4-carbon-high"
+DEFAULT_MODEL = "Gemini Carbon (Medium)"
+DEFAULT_MODEL_CATALOG_SLUG = "gemini-4-carbon-medium"
 # High-performance model pinned by the q-skystorm skill via per-run
-# `gemini_model` (other workflows stay on Carbon High or the recorded choice).
-SKYSTORM_MODEL = "Gemini 4 Neon (High)"
+# `gemini_model` (other workflows stay on Carbon Medium or the recorded choice).
+SKYSTORM_MODEL = "Gemini Neon (High)"
 SKYSTORM_MODEL_CATALOG_SLUG = "gemini-4-neon-high"
 
 # Pinning only the seat default would leave every OTHER way in on the bug, and
@@ -72,7 +73,9 @@ SKYSTORM_MODEL_CATALOG_SLUG = "gemini-4-neon-high"
 # for CODE_QUORUM_GEMINI_MODEL or the per-run `gemini_model` ask will normally
 # hand us the mis-routing form -- and it was this seat's own default until
 # 2026-07-29, so it is in shell profiles and notes. The seat therefore rewrites
-# the known-bad slug to the form that routes, wherever it arrives from.
+# the known-bad slug (and previously saved "Gemini 4 ..." display names that
+# agy 1.6.1 renamed by dropping "4") to the form that routes, wherever it
+# arrives from.
 # Everything else passes through verbatim. The slugs this seat exposes in its
 # own defaults or guidance have been checked against agy's log; the rest of the
 # catalog is UNVERIFIED, not known-good, so if another id turns out to mis-route
@@ -81,13 +84,18 @@ SKYSTORM_MODEL_CATALOG_SLUG = "gemini-4-neon-high"
 # name beats this map quietly turning it into some other model.
 # The slug that mis-routed on 2026-07-29, gemini-3.1-pro-high, left agy's
 # catalog on 1.4.5 and is NOT aliased: agy now rejects it by name, which is the
-# loud failure a stale shell profile should get. The current default slug is
-# aliased so both forms of the default stay one model and are live-proven by
-# the routing canary.
+# loud failure a stale shell profile should get. Same for dropped Argon. The
+# shipped/documented slugs and their pre-1.6.1 "Gemini 4 ..." display names are
+# aliased so both forms stay one model and are live-proven by the routing canary.
 MODEL_ROUTING_ALIASES = {
     DEFAULT_MODEL_CATALOG_SLUG: DEFAULT_MODEL,
+    "gemini 4 carbon (medium)": DEFAULT_MODEL,
+    "gemini-4-carbon-high": "Gemini Carbon (High)",
+    "gemini 4 carbon (high)": "Gemini Carbon (High)",
     SKYSTORM_MODEL_CATALOG_SLUG: SKYSTORM_MODEL,
-    "gemini-4-hydrogen-medium": "Gemini 4 Hydrogen (Medium)",
+    "gemini 4 neon (high)": SKYSTORM_MODEL,
+    "gemini-4-hydrogen-medium": "Gemini Hydrogen (Medium)",
+    "gemini 4 hydrogen (medium)": "Gemini Hydrogen (Medium)",
 }
 
 
@@ -112,12 +120,26 @@ AGY_PRIVATE_HOME_PREFIX = "code-quorum-agy-home-"
 # macOS finds the default keychain under $HOME, so a private home links to it.
 LOGIN_KEYCHAIN = Path.home() / "Library" / "Keychains" / "login.keychain-db"
 _AGY_TOKEN_NAME = "antigravity-oauth-token"
+# agy 1.5.32 renamed its login file to this. The unified name wins when the
+# file exists; hosts that never ran 1.5.32 keep the legacy name.
+_AGY_UNIFIED_TOKEN_NAME = "antigravity-oauth-token-unified"
+
+
+def _agy_token_name(agy_cli_dir: Path) -> str:
+    """The login file name in an `antigravity-cli` dir: the unified name when
+    that file exists there, else the legacy name."""
+    if (agy_cli_dir / _AGY_UNIFIED_TOKEN_NAME).exists():
+        return _AGY_UNIFIED_TOKEN_NAME
+    return _AGY_TOKEN_NAME
+
+
 # What agy needs to sign in and start in a private home (login token and
 # installation id, plus the seat's generated settings.json and agent.md).
 # Everything else in the shared ~/.gemini tree -- conversations, brain,
 # history.jsonl, summaries, and personal ~/.gemini/config hooks, skills,
-# MCP configs, and projects -- never enters a private home.
-_AGY_SEED_FILES = (_AGY_TOKEN_NAME, "installation_id")
+# MCP configs, and projects -- never enters a private home. The token's name
+# is chosen at staging time (_agy_token_name).
+_AGY_SEED_FILES = ("installation_id",)
 
 # agy 1.5.3 makes list_dir, grep_search and find_by_name inert even in custom
 # agents. The unknown-file live canary failed: only exact-path reads remained.
@@ -176,10 +198,11 @@ def seat_agent_definition() -> str:
 
 
 def _agy_token_path() -> Path:
-    """Where agy 1.2.x keeps its sign-in; the file every private home is
-    seeded from. Derived at call time so tests that move AGY_GEMINI_DIR
-    move this with it."""
-    return AGY_GEMINI_DIR / "antigravity-cli" / _AGY_TOKEN_NAME
+    """Where agy keeps its sign-in; the file every private home is seeded
+    from (unified name when present, else legacy). Derived at call time so
+    tests that move AGY_GEMINI_DIR move this with it."""
+    cli_dir = AGY_GEMINI_DIR / "antigravity-cli"
+    return cli_dir / _agy_token_name(cli_dir)
 
 
 # Return codes. Distinct so a silent empty/failed turn reads as failed, not OK.
@@ -339,13 +362,26 @@ def build_seat_settings() -> dict:
 # DEFAULT_MODEL moved from dropped Argon to Gemini 4 Carbon (High), SKYSTORM_MODEL
 # Gemini 4 Neon (High) added to catalog and routing canaries, and private HOME
 # staging only agent.md and default-cli-project.json (never copying ~/.gemini/config).
-SEAT_VERIFIED_AGY_VERSION = "1.5.25"
+# 1.5.25 verified 2026-12-05: all 19 live checks passed (482.93s) with
+# print-timeout exit-3 handling and tightened diff-first review reading budget.
+# 1.6.1 verified 2026-12-21: all 20 live checks passed (316.23s) with
+# DEFAULT_MODEL moved to Gemini Carbon (Medium) (agy 1.6.1 dropped "4" from
+# Carbon/Neon/Hydrogen display names while keeping gemini-4-* slugs), Carbon
+# Medium/High, Neon High, Hydrogen Medium, and Opus 5.5 High routing verified,
+# Keychain-backed _is_logged_in(), agy-only bin/.agentapi.*.tmp atomic shim
+# write rule, and log-based permission_grant_store validation canary.
+SEAT_VERIFIED_AGY_VERSION = "1.6.1"
 
 
 def _sbpl(path: str | Path) -> str:
     """Quote a path as an SBPL string literal (the profile is Scheme-ish)."""
     escaped = str(path).replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
+
+
+def _sbpl_regex_escape(text: str) -> str:
+    """Escape POSIX ERE metacharacters and double quotes for an SBPL #"..." regex."""
+    return re.sub(r'([\\.^$*+?()\[\]{}|"])', r"\\\1", text)
 
 
 def _fenced_read_roots(h: Path) -> list[Path]:
@@ -381,6 +417,7 @@ class _PrivateAgyHome:
 
     root: Path
     token_seed: bytes | None
+    token_name: str = _AGY_TOKEN_NAME
 
 
 def _stage_private_agy_home() -> _PrivateAgyHome:
@@ -403,7 +440,8 @@ def _stage_private_agy_home() -> _PrivateAgyHome:
         # an agy-only write grant; it remains forbidden to execute.
         (state / "bin").mkdir(mode=0o700)
         token_seed: bytes | None = None
-        for name in _AGY_SEED_FILES:
+        token_name = _agy_token_name(source / "antigravity-cli")
+        for name in (token_name, *_AGY_SEED_FILES):
             try:
                 data = (source / "antigravity-cli" / name).read_bytes()
             except FileNotFoundError:
@@ -411,8 +449,13 @@ def _stage_private_agy_home() -> _PrivateAgyHome:
             fd = os.open(state / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
-            if name == _AGY_TOKEN_NAME:
+            if name == token_name:
                 token_seed = data
+        if token_seed is not None and token_name == _AGY_UNIFIED_TOKEN_NAME:
+            # An external reader opens the old name in the private home to
+            # find the secrets to redact; a relative link inside this home
+            # always shows the current bytes. Never created in the real home.
+            (state / _AGY_TOKEN_NAME).symlink_to(_AGY_UNIFIED_TOKEN_NAME)
         # Write the seat's isolated settings directly into the private home so
         # the user's global ~/.gemini/antigravity-cli/settings.json is never
         # read or modified.
@@ -458,7 +501,7 @@ def _stage_private_agy_home() -> _PrivateAgyHome:
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
-    return _PrivateAgyHome(root=root, token_seed=token_seed)
+    return _PrivateAgyHome(root=root, token_seed=token_seed, token_name=token_name)
 
 
 def _write_token_atomically(real_token: Path, data: bytes) -> None:
@@ -489,11 +532,12 @@ def _retire_private_agy_home(private: _PrivateAgyHome) -> None:
     try:
         try:
             refreshed = (
-                private.root / ".gemini" / "antigravity-cli" / _AGY_TOKEN_NAME
+                private.root / ".gemini" / "antigravity-cli" / private.token_name
             ).read_bytes()
         except OSError:
             refreshed = b""
-        real_token = _agy_token_path()
+        # The file it was seeded from, not whatever the name resolves to now.
+        real_token = AGY_GEMINI_DIR / "antigravity-cli" / private.token_name
         if (
             refreshed
             and private.token_seed is not None
@@ -716,9 +760,17 @@ def build_sandbox_profile(
     if agy_home is not None:
         allow_state_writes += f"\n  (subpath {_sbpl(real_log_dir)})"
         allow_state_writes += f"\n  (subpath {_sbpl(state_home / 'tmp')})"
-    oauth_token = agy_root / "antigravity-oauth-token"
+    oauth_token = agy_root / _agy_token_name(agy_root)
+    # agy 1.6.1 writes bin/agentapi atomically via bin/.agentapi.<hex>.tmp and
+    # renames it into place. Restrict writes to agy's process and that exact
+    # sibling pattern; executing anything in bin/ remains denied.
+    agentapi_bin = agy_root / "bin"
+    agentapi_tmp_pattern = (
+        f"^{_sbpl_regex_escape(str(agentapi_bin))}/\\.agentapi\\.[^/]+\\.tmp$"
+    )
     agentapi_write = (
-        f"      (literal {_sbpl(agy_root / 'bin' / 'agentapi')})"
+        f"      (literal {_sbpl(agentapi_bin / 'agentapi')})\n"
+        f'      (regex #"{agentapi_tmp_pattern}")'
         if agy_home is not None
         else ""
     )
@@ -1163,9 +1215,10 @@ QUOTA_REFLEX_OUTPUT_PREFIX = "[quota reflex:"
 # the line stops at the shipped/documented surface rather than covering the
 # whole catalog.
 AGY_EXPECTED_BACKEND_LABEL = {
-    DEFAULT_MODEL: "Gemini 4 Carbon (High)",
-    SKYSTORM_MODEL: "Gemini 4 Neon (High)",
-    "Gemini 4 Hydrogen (Medium)": "Gemini 4 Hydrogen (Medium)",
+    DEFAULT_MODEL: "Gemini Carbon (Medium)",
+    "Gemini Carbon (High)": "Gemini Carbon (High)",
+    SKYSTORM_MODEL: "Gemini Neon (High)",
+    "Gemini Hydrogen (Medium)": "Gemini Hydrogen (Medium)",
     AGY_QUOTA_FALLBACK_MODEL: "Claude Opus 5.5 (High)",
 }
 
@@ -1332,13 +1385,22 @@ def resolved_backend_labels(run_log: Path) -> tuple[str, ...]:
 # and the bug this repo just chased: asked "gemini31prohigh", served
 # "gemini36flashhigh" -- caught, without anyone having described that bug to it.
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+# agy 1.6.1 dropped the "4" generation digit from Carbon/Hydrogen/Neon display
+# names ("Gemini Carbon (Medium)") while keeping it in their slugs
+# ("gemini-4-carbon-medium"). Strip only that specific dropped generation digit
+# so slug-vs-display routing checks stay accurate without conflating future
+# numbered generations (e.g. gemini-5-carbon-high).
+_GEMINI4_DROPPED_GEN_RE = re.compile(
+    r"^gemini4(?=(?:carbon|hydrogen|neon)(?:low|medium|high|xhigh)$)"
+)
 
 
 def routing_key(model_or_label: str) -> str:
     """A comparison key that agy's slug ids and its display names both reduce to,
     so 'did we get the model we asked for?' can be answered without a lookup
     table of every model pair."""
-    return _NON_ALNUM_RE.sub("", model_or_label.lower())
+    key = _NON_ALNUM_RE.sub("", model_or_label.lower())
+    return _GEMINI4_DROPPED_GEN_RE.sub("gemini", key)
 
 
 def routing_complaint(asked: str, labels: tuple[str, ...]) -> str | None:
@@ -1571,15 +1633,56 @@ _AUTH_HINTS = (
 )
 
 
+_KEYCHAIN_SECURITY = "/usr/bin/security"
+_AGY_KEYCHAIN_SERVICE = "gemini"
+_AGY_KEYCHAIN_ACCOUNT = "antigravity"
+
+
+def _has_keychain_login() -> bool:
+    """True when agy's macOS login-keychain entry exists (metadata lookup only,
+    never `-w` secret extraction). agy 1.6.1 keeps its macOS OAuth credential
+    in `login.keychain-db` without leaving a file under
+    `~/.gemini/antigravity-cli`."""
+    if _platform() != "darwin" or not LOGIN_KEYCHAIN.is_file():
+        return False
+    if not Path(_KEYCHAIN_SECURITY).is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                _KEYCHAIN_SECURITY,
+                "find-generic-password",
+                "-s",
+                _AGY_KEYCHAIN_SERVICE,
+                "-a",
+                _AGY_KEYCHAIN_ACCOUNT,
+                str(LOGIN_KEYCHAIN),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        # Inconclusive lookup (timeout or spawn error) is not proof of sign-out:
+        # let agy itself attempt auth rather than refusing a working seat.
+        logger.debug("agy keychain login lookup inconclusive: %s", exc)
+        return True
+    return proc.returncode == 0
+
+
 def _is_logged_in() -> bool:
     """Heuristic login gate (module seam so tests can override it without
-    monkeypatching Path.exists globally). agy 1.2.x signs in to
-    ~/.gemini/antigravity-cli/antigravity-oauth-token and never writes the
-    legacy Gemini CLI file ~/.gemini/oauth_creds.json that earlier releases
-    shared; either counts. Gating on the legacy file alone reported every
-    fresh install as not signed in (public repo issue #4), and the verifying
-    machine's leftover copy hid it."""
-    return _agy_token_path().exists() or AGY_OAUTH_PATH.exists()
+    monkeypatching Path.exists globally). agy signs in to the macOS login
+    keychain (1.6.1+) or to the file _agy_token_name selects under
+    ~/.gemini/antigravity-cli (the unified name from 1.5.32, else
+    antigravity-oauth-token) and never writes the legacy Gemini CLI file
+    ~/.gemini/oauth_creds.json that earlier releases shared; any of the three
+    counts. Gating on the legacy file alone reported every fresh install as
+    not signed in (public repo issue #4), and gating on disk files alone fails
+    on fresh macOS hosts where agy stores its token only in Keychain."""
+    return (
+        _agy_token_path().exists() or AGY_OAUTH_PATH.exists() or _has_keychain_login()
+    )
 
 
 def _looks_like_auth_error(stderr: str) -> bool:
@@ -1879,7 +1982,12 @@ class GeminiCliAgent(Agent):
             )
             if installed is not None and installed != self.recorded_cli_version:
                 warn_version_drift("gemini", installed, self.recorded_cli_version)
-        if not _is_logged_in():
+        # Offloaded: _is_logged_in() can spawn a macOS `security` subprocess
+        # (5s timeout), which must not block the event loop while other seats run.
+        logged_in = await asyncio.get_running_loop().run_in_executor(
+            None, _is_logged_in
+        )
+        if not logged_in:
             result = AgentResult(
                 agent=self.name,
                 output="",

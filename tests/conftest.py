@@ -14,6 +14,16 @@ def _isolate_openrouter_keychain(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_agy_keychain(request, tmp_path, monkeypatch):
+    from quorum.agents import gemini_cli
+
+    # Never read the developer's macOS Keychain in non-live unit tests.
+    if request.node.get_closest_marker("live") is not None:
+        return
+    monkeypatch.setattr(gemini_cli, "_KEYCHAIN_SECURITY", str(tmp_path / "no-security"))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_codex_home(tmp_path, monkeypatch):
     from quorum.agents import codex
 

@@ -992,7 +992,7 @@ def test_helper_roundtrip_preserves_review_artifact_grant(monkeypatch, tmp_path)
     monkeypatch.setattr(sh.SeatHelperAgent, "_submit", submit)
     agent = sh.SeatHelperAgent(
         seat="gemini",
-        model="Gemini 4 Hydrogen (Medium)",
+        model="Gemini Hydrogen (Medium)",
         extra_read_dirs=(str(artifact),),
     )
     result = asyncio.run(agent.run("read artifact", str(worktree)))

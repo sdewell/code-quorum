@@ -220,10 +220,10 @@ async def q_brainstorm_start(
 
     `gemini_model`, when supplied, runs the gemini seat on that agy model for
     this invocation only (an agy slug or display name, e.g.
-    'claude-opus-5-5-high' or 'Gemini 4 Neon (High)'). Skystorm supplies
-    'Gemini 4 Neon (High)' for dreaming (ignored with a warning when
+    'claude-opus-5-5-high' or 'Gemini Neon (High)'). Skystorm supplies
+    'Gemini Neon (High)' for dreaming (ignored with a warning when
     CODE_QUORUM_GEMINI_BACKEND=sdk is active); other unconfigured CLI calls use
-    Gemini 4 Carbon (High).
+    Gemini Carbon (Medium).
 
     `claude_model`, when supplied, runs the claude seat on that model for this
     invocation only (a model id the claude CLI accepts, e.g. 'claude-fable-5-2').

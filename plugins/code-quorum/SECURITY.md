@@ -109,7 +109,8 @@ the shell. The sandbox confines that shell:
   interpreter, `env`, `xargs`, `sed` or `awk` is on the list, because each can
   start other programs.
 - Only the agy binary, started by `sandbox-exec`, has network access and may
-  write its runtime state, its private `TMPDIR`, and its `bin/agentapi` shim.
+  write its runtime state, its private `TMPDIR`, and its `bin/agentapi` shim
+  (including its atomic `bin/.agentapi.*.tmp` staging file).
   A shell cannot re-execute agy to gain those rights.
 - Shells and utilities cannot write files. They can write only to `/dev/null`,
   `/dev/fd`, and the terminal agy opens for them; only agy may open a
@@ -123,7 +124,7 @@ the shell. The sandbox confines that shell:
 The tool list is not the boundary; the sandbox decides what any tool can
 reach. Live checks prove the shell is refused a workspace write, a program not
 on the list, a TCP connection (zsh's built-in and `curl`; this network canary
-runs on `Gemini 4 Hydrogen (Medium)` because Gemini 4 Carbon's server-side
+runs on `Gemini Hydrogen (Medium)` because Gemini Carbon's server-side
 safety filter deterministically blocks prompts containing `zmodload zsh/net/tcp
 && ztcp`, while Seatbelt enforces network denial on the process regardless of
 model), and a read outside `cwd`. Each check first proves its shell ran, so a

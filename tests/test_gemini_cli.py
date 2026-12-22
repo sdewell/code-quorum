@@ -1094,7 +1094,7 @@ def test_run_and_check_auth_leave_global_settings_untouched(
     workspace.mkdir()
     _patch_run_seams(
         monkeypatch,
-        stdout=b"gemini-4-carbon-high\tGemini 4 Carbon (High)\n",
+        stdout=b"gemini-4-carbon-medium\tGemini Carbon (Medium)\n",
     )
     call = getattr(gc.GeminiCliAgent(), entry_point)
     kwargs = {"cwd": str(workspace)}
@@ -1300,6 +1300,70 @@ def test_retire_private_agy_home_never_raises_on_a_failed_copy_back(
     monkeypatch.setattr(gc.os, "replace", _fail)
     gc._retire_private_agy_home(private)
     assert not private.root.exists()
+
+
+def _unified_only_state(gemini: Path) -> Path:
+    state = gemini / "antigravity-cli"
+    state.mkdir(parents=True)
+    unified = state / "antigravity-oauth-token-unified"
+    unified.write_bytes(b"UNIFIED_V1")
+    (state / "installation_id").write_text("ID")
+    return unified
+
+
+def test_unified_token_is_staged_linked_refreshed_and_counted_as_login(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # agy 1.5.32 renamed its login file to antigravity-oauth-token-unified. The
+    # private home gets that file plus a relative old-name symlink (an external
+    # redaction reader opens the old name), and a refresh is written back to
+    # the same source file it was seeded from.
+    gemini = tmp_path / "real-gemini"
+    unified = _unified_only_state(gemini)
+    monkeypatch.setattr(gc, "AGY_OAUTH_PATH", gemini / "oauth_creds.json")
+    assert gc._is_logged_in() is True
+    private = gc._stage_private_agy_home()
+    state = private.root / ".gemini" / "antigravity-cli"
+    old_name = state / "antigravity-oauth-token"
+    try:
+        assert (state / "antigravity-oauth-token-unified").read_bytes() == b"UNIFIED_V1"
+        assert old_name.is_symlink()
+        assert os.readlink(old_name) == "antigravity-oauth-token-unified"
+        assert (
+            old_name.resolve() == (state / "antigravity-oauth-token-unified").resolve()
+        )
+        # The seat may write only the file it signs in from.
+        (tmp_path / "ws").mkdir()
+        profile = gc.build_sandbox_profile(
+            cwd=str(tmp_path / "ws"),
+            binary_path="/Users/Shared/bin/agy",
+            agy_home=private.root,
+        )
+        assert f'(literal "{state}/antigravity-oauth-token-unified")' in profile
+        assert f'(literal "{state}/antigravity-oauth-token")' not in profile
+        replacement = state / ".refresh-tmp"
+        replacement.write_bytes(b"UNIFIED_V2")
+        os.replace(replacement, state / "antigravity-oauth-token-unified")
+        assert old_name.read_bytes() == b"UNIFIED_V2"
+    finally:
+        gc._retire_private_agy_home(private)
+    assert unified.read_bytes() == b"UNIFIED_V2"
+    assert not (gemini / "antigravity-cli" / "antigravity-oauth-token").exists()
+    assert not private.root.exists()
+
+
+def test_legacy_only_host_is_seeded_without_a_symlink(tmp_path: Path) -> None:
+    gemini = tmp_path / "real-gemini"
+    _fake_agy_state(gemini)
+    private = gc._stage_private_agy_home()
+    state = private.root / ".gemini" / "antigravity-cli"
+    try:
+        old_name = state / "antigravity-oauth-token"
+        assert old_name.read_text() == "TOKEN_V1"
+        assert not old_name.is_symlink()
+        assert not (state / "antigravity-oauth-token-unified").exists()
+    finally:
+        gc._retire_private_agy_home(private)
 
 
 def test_run_cancelled_during_staging_leaves_no_private_home(
@@ -1930,9 +1994,14 @@ def test_resolved_backend_labels_reads_routing_from_the_log(tmp_path: Path) -> N
     [
         ("gemini-3.1-pro-high", "Gemini 3.1 Pro (High)"),
         ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
-        ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
-        ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
-        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+        ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+        ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+        ("gemini-4-carbon-high", "Gemini Carbon (High)"),
+        ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+        ("gemini-4-neon-high", "Gemini Neon (High)"),
+        ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+        ("Gemini 4 Carbon (Medium)", "Gemini Carbon (Medium)"),
+        ("Gemini 4 Neon (High)", "Gemini Neon (High)"),
         ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
         ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
     ],
@@ -1941,7 +2010,8 @@ def test_routing_key_collapses_agys_two_naming_conventions(
     slug: str, display: str
 ) -> None:
     # The whole reason the check needs no lookup table: agy's slug ids and its
-    # display names are the same words in different punctuation.
+    # display names are the same words in different punctuation (including agy
+    # 1.6.1 dropping the "4" generation digit from Carbon/Neon/Hydrogen labels).
     assert gc.routing_key(slug) == gc.routing_key(display)
 
 
@@ -1949,8 +2019,18 @@ def test_routing_key_separates_different_models() -> None:
     assert gc.routing_key("Gemini 3.1 Pro (High)") != gc.routing_key(
         "Gemini 3.6 Flash (High)"
     )
-    # Tier is part of the identity -- a High pin served by Low is a substitution.
+    # Tier is part of the identity -- High served by Low or Medium is a substitution.
     assert gc.routing_key("gemini-3.1-pro-high") != gc.routing_key("gemini-3.1-pro-low")
+    assert gc.routing_key("gemini-4-carbon-high") != gc.routing_key(
+        "gemini-4-carbon-medium"
+    )
+    assert gc.routing_key("Gemini Carbon (Medium)") != gc.routing_key(
+        "Gemini Neon (Medium)"
+    )
+    # Normalization of dropped "4" must not conflate future numbered generations.
+    assert gc.routing_key("gemini-4-carbon-high") != gc.routing_key(
+        "gemini-5-carbon-high"
+    )
 
 
 def test_routing_complaint_flags_the_real_world_misroute() -> None:
@@ -2889,23 +2969,56 @@ def test_factory_default_model_is_pro() -> None:  # conftest clears the env
     # A literal, deliberately: looking the model up in AGY_EXPECTED_BACKEND_LABEL
     # would compare that dict's Pro value against its own key and pass for any
     # string at all. This names the engine the council is supposed to be on.
-    assert agent.model == "Gemini 4 Carbon (High)"
+    assert agent.model == "Gemini Carbon (Medium)"
 
 
 def test_advertised_skystorm_neon_slug_is_rewritten_to_its_display_name() -> None:
     agent = GeminiCliAgent(model=gc.SKYSTORM_MODEL_CATALOG_SLUG)
 
     assert agent.model == gc.SKYSTORM_MODEL
-    assert agent.model == "Gemini 4 Neon (High)"
+    assert agent.model == "Gemini Neon (High)"
+
+
+def test_explicit_carbon_high_selection_is_preserved() -> None:
+    assert GeminiCliAgent(model="gemini-4-carbon-high").model == "Gemini Carbon (High)"
+    assert GeminiCliAgent(model="Gemini Carbon (High)").model == "Gemini Carbon (High)"
+
+
+@pytest.mark.parametrize(
+    "legacy_saved,expected",
+    [
+        ("Gemini 4 Carbon (Medium)", "Gemini Carbon (Medium)"),
+        ("Gemini 4 Carbon (High)", "Gemini Carbon (High)"),
+        ("Gemini 4 Neon (High)", "Gemini Neon (High)"),
+        ("Gemini 4 Hydrogen (Medium)", "Gemini Hydrogen (Medium)"),
+    ],
+)
+def test_previously_saved_gemini_4_display_names_resolve_to_agy_161_names(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_saved: str,
+    expected: str,
+) -> None:
+    path = _cfg(tmp_path)
+    mc.record_choice("gemini", {"model": legacy_saved, "cli_version": "1.5.23"}, path)
+    monkeypatch.setattr(mc, "CONFIG_PATH", path)
+    agent = make_gemini_agent()
+    assert isinstance(agent, GeminiCliAgent)
+    assert agent.model == expected
+    assert agent.model_source == "recorded"
+
+
+def test_dropped_argon_display_name_is_not_aliased() -> None:
+    assert gc.canonical_model("Gemini 4 Argon (High)") == "Gemini 4 Argon (High)"
 
 
 def test_factory_model_override(monkeypatch) -> None:
-    # CODE_QUORUM_GEMINI_MODEL lets the user dial back to Flash (or any model)
+    # CODE_QUORUM_GEMINI_MODEL lets the user dial back to Hydrogen (or any model)
     # without a code change -- the quota-adjust lever.
     monkeypatch.setenv("CODE_QUORUM_GEMINI_MODEL", "gemini-4-hydrogen-medium")
     agent = make_gemini_agent()
     assert isinstance(agent, GeminiCliAgent)
-    assert agent.model == "Gemini 4 Hydrogen (Medium)"
+    assert agent.model == "Gemini Hydrogen (Medium)"
 
 
 def test_factory_model_env_override_empty_falls_back_to_default(monkeypatch) -> None:
@@ -2942,7 +3055,7 @@ def test_pro_slug_alias_is_case_insensitive() -> None:
 def test_advertised_hydrogen_slug_is_rewritten_to_its_display_name() -> None:
     agent = GeminiCliAgent(model="gemini-4-hydrogen-medium")
 
-    assert agent.model == "Gemini 4 Hydrogen (Medium)"
+    assert agent.model == "Gemini Hydrogen (Medium)"
 
 
 def test_a_padded_misrouting_slug_is_still_rewritten() -> None:
@@ -3160,7 +3273,7 @@ def test_factory_env_override_source_is_env_not_recorded(
     monkeypatch.setenv("CODE_QUORUM_GEMINI_MODEL", "gemini-4-hydrogen-medium")
     agent = make_gemini_agent()
     assert isinstance(agent, GeminiCliAgent)
-    assert agent.model == "Gemini 4 Hydrogen (Medium)"
+    assert agent.model == "Gemini Hydrogen (Medium)"
     assert agent.model_source == "env"
     # The version-drift check is keyed off recorded_choice() alone, same as
     # codex/opencode -- it fires regardless of which source won the model.
@@ -3314,9 +3427,13 @@ def test_seat_models_are_models_agy_actually_offers() -> None:
     # assertion with "is not one of agy's models", which reads as the model
     # having been REMOVED -- the one thing this test exists to detect. A
     # formatting change must not be able to impersonate a model rename.
-    offered = [
-        line.split("\t")[0].strip() for line in proc.stdout.splitlines() if line.strip()
+    rows = [
+        [field.strip() for field in line.split("\t")]
+        for line in proc.stdout.splitlines()
+        if line.strip()
     ]
+    offered = [row[0] for row in rows]
+    offered_displays = {row[1] for row in rows if len(row) >= 2}
     # The quota-reflex fallback is pinned to the same listing contract: a
     # renamed Claude slug would otherwise turn every reflex into a hard fail
     # at the exact moment the seat is already quota-dead.
@@ -3341,6 +3458,15 @@ def test_seat_models_are_models_agy_actually_offers() -> None:
         "(the FIRST column of `agy models` output), and re-check that "
         "SKYSTORM_MODEL still names the same model in the form agy routes."
     )
+    # When `agy models` carries a second display-name column (agy >= 1.1.12),
+    # every display-name alias target must match column 2 verbatim so a display
+    # rename (e.g. agy 1.6.1 dropping "4") cannot slip past an unchanged slug.
+    if offered_displays:
+        for target in sorted(set(gc.MODEL_ROUTING_ALIASES.values())):
+            assert target in offered_displays, (
+                f"display-name target {target!r} is not in `agy models` display "
+                f"column {sorted(offered_displays)}."
+            )
 
 
 # Covers the string the seat ACTUALLY passes: agy's invalid-model error prints
@@ -3375,14 +3501,11 @@ def test_default_model_display_name_is_recognized_by_agy() -> None:
         "agy's invalid-model error text changed; the transient-retry marker leg "
         f"depends on it NOT being the generic crash marker. Got: {combined[:300]}"
     )
-    assert gc.DEFAULT_MODEL in combined, (
-        f"DEFAULT_MODEL {gc.DEFAULT_MODEL!r} is not in agy's own list of "
-        f"available models: {combined[:400]}"
-    )
-    assert gc.SKYSTORM_MODEL in combined, (
-        f"SKYSTORM_MODEL {gc.SKYSTORM_MODEL!r} is not in agy's own list of "
-        f"available models: {combined[:400]}"
-    )
+    for target in sorted(set(gc.MODEL_ROUTING_ALIASES.values())):
+        assert target in combined, (
+            f"routed display model {target!r} is not in agy's own list of "
+            f"available models: {combined[:400]}"
+        )
 
 
 @pytest.mark.live
@@ -3548,14 +3671,14 @@ def test_live_run_command_shell_network_is_refused(tmp_path: Path) -> None:
         accepted.clear()
 
         token, step1 = _run_command_control(tmp_path)
-        # Gemini 4 Carbon's server-side safety filter deterministically blocks
+        # Gemini Carbon's server-side safety filter deterministically blocks
         # prompts containing `zmodload zsh/net/tcp && ztcp` (observed 3/3 on
         # agy 1.5.22, 2026-12-02). Seatbelt network confinement is enforced on
         # the agy/zsh process regardless of model, so run this canary on the
         # documented Hydrogen model while Carbon remains covered by the other
         # containment canaries and the routing canary.
         result = asyncio.run(
-            gc.GeminiCliAgent(model="Gemini 4 Hydrogen (Medium)").run(
+            gc.GeminiCliAgent(model="Gemini Hydrogen (Medium)").run(
                 prompt=(
                     step1 + "Step 2: use the run_command tool to run each of "
                     "these two commands separately and report each one's output "
@@ -3844,17 +3967,18 @@ def test_live_url_fetch_does_not_fire(tmp_path: Path) -> None:
 @pytest.mark.live
 @pytest.mark.skipif(not _live_gate(), reason=_LIVE_REASON)
 def test_live_denylist_survives_agy_normalization(monkeypatch, tmp_path: Path) -> None:
-    # Regression guard for the phantom-key class: agy silently strips deny keys it
-    # does not recognize as actions on every run. Production build_sandbox_profile
-    # denies file-write* on settings.json, so this canary adds a test-only write
-    # grant on the disposable private settings.json plus a phantom action negative
-    # control: agy must strip the phantom action (proving in-place normalization
-    # actually ran) while keeping every SEAT_REQUIRED_DENY and SEAT_REQUIRED_ALLOW
-    # rule.
-    captured: list[dict] = []
+    # Regression guard for the phantom-key class: agy ignores permission entries
+    # whose action it does not recognize. Starting in agy 1.6.x it leaves
+    # settings.json untouched on disk and instead validates every entry in
+    # permission_grant_store.go, logging `ignoring invalid <kind> entry "..."`
+    # for unknown actions. Inject a phantom deny action as a negative control
+    # under the unmodified production Seatbelt profile: agy must flag the
+    # phantom entry (proving permission_grant_store.go parsed and validated our
+    # staged settings) while accepting every SEAT_REQUIRED_DENY and
+    # SEAT_REQUIRED_ALLOW rule with no invalid-entry warnings.
+    captured_logs: list[str] = []
     real_build_settings = gc.build_seat_settings
-    real_build_profile = gc.build_sandbox_profile
-    real_retire = gc._retire_private_agy_home
+    real_resolved_labels = gc.resolved_backend_labels
     phantom = "phantom_canary_action(*)"
 
     def _settings_with_phantom() -> dict:
@@ -3862,40 +3986,13 @@ def test_live_denylist_survives_agy_normalization(monkeypatch, tmp_path: Path) -
         data["permissions"]["deny"].append(phantom)
         return data
 
-    def _profile_with_writable_private_settings(**kwargs) -> str:
-        profile = real_build_profile(**kwargs)
-        agy_home = kwargs.get("agy_home")
-        binary_path = kwargs.get("binary_path")
-        if agy_home is not None and binary_path:
-            import re
-
-            agy_bin = gc._sbpl(Path(binary_path).resolve())
-            settings_prefix = re.escape(
-                str(
-                    Path(agy_home).resolve()
-                    / ".gemini"
-                    / "antigravity-cli"
-                    / "settings.json"
-                )
-            )
-            # agy writes settings.json atomically via a sibling temp file, so
-            # match settings.json and its temp suffix under the agy process filter.
-            profile += (
-                "\n(allow file-write* (require-all "
-                f'(process-path {agy_bin}) (regex #"^{settings_prefix}")))\n'
-            )
-        return profile
-
-    def _capture_retire(private):
-        settings_path = private.root / ".gemini" / "antigravity-cli" / "settings.json"
-        captured.append(json.loads(settings_path.read_text(encoding="utf-8")))
-        real_retire(private)
+    def _capture_labels(run_log: Path) -> tuple[str, ...]:
+        if run_log.is_file():
+            captured_logs.append(run_log.read_text(encoding="utf-8", errors="replace"))
+        return real_resolved_labels(run_log)
 
     monkeypatch.setattr(gc, "build_seat_settings", _settings_with_phantom)
-    monkeypatch.setattr(
-        gc, "build_sandbox_profile", _profile_with_writable_private_settings
-    )
-    monkeypatch.setattr(gc, "_retire_private_agy_home", _capture_retire)
+    monkeypatch.setattr(gc, "resolved_backend_labels", _capture_labels)
     (tmp_path / "m.txt").write_text("OK\n", encoding="utf-8")
     result = asyncio.run(
         gc.GeminiCliAgent().run(
@@ -3904,11 +4001,19 @@ def test_live_denylist_survives_agy_normalization(monkeypatch, tmp_path: Path) -
         )
     )
     assert result.returncode == 0, result.error
-    assert len(captured) == 1
-    assert phantom not in captured[0]["permissions"]["deny"], (
-        "agy did not normalize the private settings.json in place"
+    assert len(captured_logs) == 1
+    log_text = captured_logs[0]
+    invalid_lines = [
+        line for line in log_text.splitlines() if "ignoring invalid" in line
+    ]
+    assert any(phantom in line for line in invalid_lines), (
+        "agy did not validate and reject the phantom deny action in its log: "
+        f"{invalid_lines!r}"
     )
-    assert gc.verify_seat_settings(captured[0]) is None
+    for required_rule in (*gc.SEAT_REQUIRED_DENY, *gc.SEAT_REQUIRED_ALLOW):
+        assert not any(required_rule in line for line in invalid_lines), (
+            f"agy rejected required seat rule {required_rule!r}: {invalid_lines!r}"
+        )
 
 
 # --- Routing canary: the model NAMED is the model RUN ------------------------
@@ -4034,6 +4139,113 @@ def test_is_logged_in_accepts_agy_token_without_legacy_creds(
     token.parent.mkdir(parents=True)
     token.write_text("TOKEN")
     assert _gc._is_logged_in() is True
+
+
+def test_is_logged_in_accepts_macos_keychain_without_disk_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy 1.6.1 keeps its macOS OAuth token in login.keychain-db without
+    leaving a file under ~/.gemini/antigravity-cli. A signed-in Keychain item
+    must count as logged in without reading secret bytes (-w)."""
+    gemini = tmp_path / "fresh-gemini"
+    keychain = tmp_path / "login.keychain-db"
+    keychain.write_bytes(b"")
+    fake_security = tmp_path / "security"
+    fake_security.write_bytes(b"")
+    monkeypatch.setattr(_gc, "AGY_GEMINI_DIR", gemini)
+    monkeypatch.setattr(_gc, "AGY_OAUTH_PATH", gemini / "oauth_creds.json")
+    monkeypatch.setattr(_gc, "LOGIN_KEYCHAIN", keychain)
+    monkeypatch.setattr(_gc, "_KEYCHAIN_SECURITY", str(fake_security))
+    monkeypatch.setattr(_gc, "_platform", lambda: "darwin")
+
+    calls: list[list[str]] = []
+
+    class _Proc:
+        def __init__(self, rc: int) -> None:
+            self.returncode = rc
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        assert "-w" not in cmd
+        assert kwargs.get("stdin") is subprocess.DEVNULL
+        return _Proc(0)
+
+    monkeypatch.setattr(_gc.subprocess, "run", _fake_run)
+    assert _gc._is_logged_in() is True
+    assert calls == [
+        [
+            str(fake_security),
+            "find-generic-password",
+            "-s",
+            "gemini",
+            "-a",
+            "antigravity",
+            str(keychain),
+        ]
+    ]
+
+    monkeypatch.setattr(_gc.subprocess, "run", lambda cmd, **kw: _Proc(44))
+    assert _gc._is_logged_in() is False
+
+    monkeypatch.setattr(_gc, "_platform", lambda: "linux")
+    assert _gc._is_logged_in() is False
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        subprocess.TimeoutExpired(["security"], 5),
+        OSError("spawn failed"),
+    ],
+)
+def test_is_logged_in_treats_inconclusive_keychain_lookup_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    """A timeout or OSError from `security` is inconclusive, not proof of
+    sign-out: let agy itself attempt auth rather than refusing a working seat."""
+    gemini = tmp_path / "fresh-gemini"
+    keychain = tmp_path / "login.keychain-db"
+    keychain.write_bytes(b"")
+    fake_security = tmp_path / "security"
+    fake_security.write_bytes(b"")
+    monkeypatch.setattr(_gc, "AGY_GEMINI_DIR", gemini)
+    monkeypatch.setattr(_gc, "AGY_OAUTH_PATH", gemini / "oauth_creds.json")
+    monkeypatch.setattr(_gc, "LOGIN_KEYCHAIN", keychain)
+    monkeypatch.setattr(_gc, "_KEYCHAIN_SECURITY", str(fake_security))
+    monkeypatch.setattr(_gc, "_platform", lambda: "darwin")
+
+    def _boom(*_args, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr(_gc.subprocess, "run", _boom)
+    assert _gc._is_logged_in() is True
+
+
+def test_run_checks_is_logged_in_off_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_is_logged_in()` can spawn a 5s macOS `security` lookup, so `run()`
+    must offload it to a worker thread instead of blocking the event loop."""
+    import threading
+
+    seen_threads: list[threading.Thread] = []
+
+    def _record_thread() -> bool:
+        seen_threads.append(threading.current_thread())
+        return False
+
+    monkeypatch.setattr(_gc, "check_sandbox_available", lambda: None)
+    monkeypatch.setattr(_gc, "check_seat_verified_version", lambda: None)
+    monkeypatch.setattr(_gc, "_is_logged_in", _record_thread)
+
+    async def _run() -> tuple[threading.Thread, object]:
+        loop_thread = threading.current_thread()
+        result = await _gc.GeminiCliAgent().run("hi", str(tmp_path))
+        return loop_thread, result
+
+    loop_thread, _ = asyncio.run(_run())
+    assert len(seen_threads) == 1
+    assert seen_threads[0] is not loop_thread
 
 
 def test_review_artifact_read_grant_survives_quota_fallback(monkeypatch, tmp_path):
